@@ -5,6 +5,9 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "distributed-task-tracer"
 version = "0.1.0"
+authors = [
+  { name="Alex", email="alex@example.com" },
+]
 description = "A distributed tracing and debugging toolkit for CLI-based task pipelines and workflows."
 readme = "README.md"
 requires-python = ">=3.8"
@@ -14,5 +17,14 @@ classifiers = [
     "Operating System :: OS Independent",
 ]
 dependencies = [
-    "click",
+    "rich>=13.0.0",
+    "click>=8.0.0",
+    "aiofiles>=23.0.0",
+    "psutil>=5.9.0",
+]
+
+[project.optional-dependencies]
+ui = [
+    "flask>=2.0.0",
+    "textual>=0.30.0",
 ]
