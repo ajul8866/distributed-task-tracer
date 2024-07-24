@@ -1,14 +1,14 @@
 [build-system]
-requires = ["setuptools>=61.0"]
+requires = ["setuptools>=61.0", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "distributed-task-tracer"
 version = "0.1.0"
 authors = [
-  { name="Alex", email="alex@example.com" },
+    { name = "Your Name", email = "you@example.com" },
 ]
-description = "A distributed tracing and debugging toolkit for CLI-based task pipelines and workflows."
+description = "A distributed tracing and debugging toolkit for CLI-based task pipelines."
 readme = "README.md"
 requires-python = ">=3.8"
 classifiers = [
@@ -17,14 +17,31 @@ classifiers = [
     "Operating System :: OS Independent",
 ]
 dependencies = [
-    "rich>=13.0.0",
-    "click>=8.0.0",
-    "aiofiles>=23.0.0",
-    "psutil>=5.9.0",
+    "click",
+    "rich",
+    "psutil",
+    "requests",
+    "typing-extensions",
 ]
 
 [project.optional-dependencies]
-ui = [
-    "flask>=2.0.0",
-    "textual>=0.30.0",
-]
+tui = ["textual>=0.42.0"]
+
+[project.scripts]
+dttracer = "dttracer.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-dir]
+"" = "src"
+
+[tool.dttracer]
+# Configuration for the dttracer library and CLI.
+# Determines where trace data is stored or sent.
+# Can be 'local' for a file on disk, or an HTTP endpoint like 'http://localhost:8000/api/traces'.
+endpoint = "local"
+# The local file path to write traces to if 'endpoint' is 'local'.
+local_path = "dttracer_trace.log"
+# Enables logging of the tracer's internal operations.
+log_tracer = true
