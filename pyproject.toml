@@ -1,47 +1,61 @@
 [build-system]
-requires = ["setuptools>=61.0", "wheel"]
+requires = ["setuptools>=61.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "distributed-task-tracer"
 version = "0.1.0"
-authors = [
-    { name = "Your Name", email = "you@example.com" },
-]
 description = "A distributed tracing and debugging toolkit for CLI-based task pipelines."
-readme = "README.md"
 requires-python = ">=3.8"
+readme = "README.md"
+license = {text = "MIT"}
+authors = [
+    {name = "Jane Doe", email = "jane.doe@example.com"}
+]
 classifiers = [
-    "Programming Language :: Python :: 3",
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
     "License :: OSI Approved :: MIT License",
-    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.8",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Software Development :: Debuggers",
+    "Topic :: System :: Logging",
+    "Topic :: System :: Monitoring",
 ]
 dependencies = [
-    "click",
-    "rich",
-    "psutil",
-    "requests",
-    "typing-extensions",
+    "click>=8.0.0",
+    "rich>=13.0.0",
+    "websockets>=10.0",
+    "pydantic>=2.0.0",
+    "aiofiles>=0.8.0",
+    "packaging",
 ]
 
 [project.optional-dependencies]
-tui = ["textual>=0.42.0"]
+dev = [
+    "black>=23.0.0",
+    "flake8>=6.0.0",
+    "pytest>=7.0.0",
+    "pytest-asyncio>=0.21.0",
+    "mypy>=1.0.0",
+]
 
 [project.scripts]
 dttracer = "dttracer.cli:main"
 
+[project.urls]
+"Homepage" = "https://github.com/janedoe/distributed-task-tracer"
+"Bug Tracker" = "https://github.com/janedoe/distributed-task-tracer/issues"
+"Source" = "https://github.com/janedoe/distributed-task-tracer"
+
 [tool.setuptools.packages.find]
 where = ["src"]
 
-[tool.setuptools.package-dir]
-"" = "src"
-
-[tool.dttracer]
-# Configuration for the dttracer library and CLI.
-# Determines where trace data is stored or sent.
-# Can be 'local' for a file on disk, or an HTTP endpoint like 'http://localhost:8000/api/traces'.
-endpoint = "local"
-# The local file path to write traces to if 'endpoint' is 'local'.
-local_path = "dttracer_trace.log"
-# Enables logging of the tracer's internal operations.
-log_tracer = true
+[tool.black]
+line-length = 88
+preview = true
