@@ -1,10 +1,12 @@
-"""distributed-task-tracer (dttracer): A toolkit for distributed tracing.
+"""distributed-task-tracer: A distributed tracing toolkit.
 
-A lightweight Python library and CLI proxy for instrumenting, tracing,
-and debugging complex command-line task pipelines.
+A lightweight library and CLI tool for tracing and debugging
+complex, distributed command-line workflows.
 """
 
-from .tracer import Span, generate_span_id
+from .span import TraceSpan
 
 __version__ = "0.1.0"
-__all__ = ["Span", "generate_span_id"]
+__all__ = [
+    "TraceSpan",
+]
