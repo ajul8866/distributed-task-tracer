@@ -1,80 +1,131 @@
-"""Core tracing functionality for dttracer.
-
-Provides the `Span` class for generating trace data and the
-`generate_span_id` utility function.
-"""
-
-import time
+import contextlib
+import contextvars
+import logging
 import uuid
+from typing import Generator, Optional, Any, Dict
 
-from typing import Optional, Dict, Any
+from .span import Span, SpanStatus
+
+# Use contextvars to maintain a thread-local context for the active span.
+# This is crucial for instrumenting applications that might use threading or async tasks.
+_active_span_context: contextvars.ContextVar[Optional[Span]] = contextvars.ContextVar(
+    'active_span', default=None
+)
+
+log = logging.getLogger(__name__)
 
 
-def generate_span_id() -> str:
-    """Generates a new, random 64-bit span ID.
-
-    Returns:
-        A unique string identifier for a span.
+class Tracer:
     """
-    return uuid.uuid4().hex[:16]
+    Manages the creation and lifecycle of Spans.
 
-
-class Span:
-    """A single unit of work in a trace.
-
-    A span represents a timed operation. It contains a name, a unique
-    ID, a reference to its parent span, and a dictionary of metadata.
+    This is the central component for instrumentation. It provides methods to
+    create and manage spans, and handles the propagation of context
+    using Python's contextvars.
     """
 
-    def __init__(self, name: str, parent_span: Optional['Span'] = None):
-        """Initializes a new Span.
+    def __init__(self, service_name: str):
+        if not service_name:
+            raise ValueError("Service name cannot be empty.")
+        self.service_name = service_name
+        self._spans: Dict[str, Span] = {}
 
-        Args:
-            name: A descriptive name for the operation.
-            parent_span: The parent Span, if this is a child operation.
+    @property
+    def active_span(self) -> Optional[Span]:
+        """Gets the currently active span from the context."""
+        return _active_span_context.get()
+
+    def start_span(
+        self,
+        operation_name: str,
+        parent: Optional[Span] = None,
+        tags: Optional[Dict[str, Any]] = None,
+    ) -> Span:
         """
-        self.name = name
-        self.id = generate_span_id()
-        self.parent_id: Optional[str] = parent_span.id if parent_span else None
-        self.start_time = time.time()
-        self.end_time: Optional[float] = None
-        self.metadata: Dict[str, Any] = {}
-        self.logs: list[Dict[str, Any]] = []
+        Starts a new span.
 
-    def set_metadata(self, key: str, value: Any) -> None:
-        """Sets a metadata key-value pair on the span."""
-        self.metadata[key] = value
-
-    def log_event(self, message: str, **kwargs) -> None:
-        """Logs an event with an optional timestamp and fields.
-
-        Args:
-            message: The log message.
-            **kwargs: Additional fields to include with the log event.
+        If a parent is not explicitly provided, it will be inferred from the
+        currently active span in the context.
         """
-        self.logs.append({
-            'timestamp': time.time(),
-            'message': message,
-            'fields': kwargs
-        })
+        if not operation_name:
+            raise ValueError("Operation name for a span cannot be empty.")
 
-    def finish(self) -> None:
-        """Marks the span as finished and records the end time."""
-        if self.end_time is None:
-            self.end_time = time.time()
+        # Use the provided parent, or get the active span from the context.
+        effective_parent = parent or self.active_span
 
-    def to_dict(self) -> Dict[str, Any]:
-        """Serializes the span into a dictionary.
+        span = Span(
+            trace_id=effective_parent.trace_id if effective_parent else str(uuid.uuid4()),
+            span_id=str(uuid.uuid4()),
+            parent_span_id=effective_parent.span_id if effective_parent else None,
+            operation_name=operation_name,
+            service_name=self.service_name,
+            tags=tags or {},
+        )
+        self._spans[span.span_id] = span
+        log.debug(
+            "Started span: span_id=%s, trace_id=%s, parent_id=%s, operation='%s'",
+            span.span_id,
+            span.trace_id,
+            span.parent_span_id,
+            span.operation_name,
+        )
+        return span
 
-        Returns:
-            A dictionary representation of the span's data.
+    def finish_span(self, span: Span, status: SpanStatus = SpanStatus.OK):
+        """Finishes a given span with an optional status."""
+        if span.span_id not in self._spans:
+            log.warning("Attempted to finish an unknown or already finished span: %s", span.span_id)
+            return
+
+        span.finish(status)
+        log.debug(
+            "Finished span: span_id=%s, operation='%s', duration_ms=%.2f",
+            span.span_id,
+            span.operation_name,
+            span.duration_ms,
+        )
+
+    def _set_active_span(self, span: Optional[Span]) -> None:
+        """Sets the given span as the active one in the current context."""
+        _active_span_context.set(span)
+
+    @contextlib.contextmanager
+    def start_as_current_span(
+        self,
+        operation_name: str,
+        tags: Optional[Dict[str, Any]] = None,
+    ) -> Generator[Span, None, None]:
         """
-        return {
-            'name': self.name,
-            'id': self.id,
-            'parent_id': self.parent_id,
-            'start_time': self.start_time,
-            'end_time': self.end_time,
-            'metadata': self.metadata,
-            'logs': self.logs,
-        }
+        A context manager for creating and automatically managing a span.
+
+        The new span becomes the active span for the duration of the `with` block.
+        This is the preferred way to instrument code.
+
+        Example:
+            with tracer.start_as_current_span("my-operation") as span:
+                # do some work
+                span.set_tag("key", "value")
+        """
+        # The parent is automatically inferred from the current context.
+        span = self.start_span(operation_name=operation_name, tags=tags)
+
+        # Use a token to restore the previous active span when exiting the context.
+        token = _active_span_context.set(span)
+        try:
+            yield span
+        except Exception as e:
+            # If an exception occurs, mark the span as an error and log it.
+            span.set_tag("error", True)
+            span.set_tag("error.message", str(e))
+            self.finish_span(span, SpanStatus.ERROR)
+            raise  # Re-raise the exception after recording it.
+        finally:
+            # Restore the previous active span.
+            _active_span_context.reset(token)
+            # If the block finished without an exception, mark the span as OK.
+            if span.is_open():
+                self.finish_span(span, SpanStatus.OK)
+
+    def get_all_spans(self) -> list[Span]:
+        """Returns a list of all spans created by this tracer instance."""
+        return list(self._spans.values())
