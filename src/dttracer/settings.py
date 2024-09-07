@@ -1,31 +1,32 @@
-"""Configuration settings for dttracer."""
+"""Global configuration and settings for dttracer."""
 
 import os
-from pathlib import Path
+from typing import Optional
 
-# --- Path Configuration ---
-# The root directory of the user's project, where .dttracer/ will be created.
-# Defaults to the current working directory when the tracer is initialized.
-PROJECT_ROOT = Path.cwd()
 
-# The directory where dttracer will store its data.
-DTTRACER_DIR = PROJECT_ROOT / ".dttracer"
+class Settings:
+    """Holds configuration settings for the tracer and UI."""
 
-# --- Server Configuration ---
-# Host and port for the central collector UI.
-# Can be overridden by environment variables.
-UI_HOST = os.environ.get("DTTRACER_UI_HOST", "127.0.0.1")
-UI_PORT = int(os.environ.get("DTTRACER_UI_PORT", "8080"))
+    def __init__(self):
+        # Collector settings
+        self.collector_endpoint: str = os.getenv("DTTRACER_COLLECTOR_ENDPOINT", "http://localhost:8000/ingest")
+        self.collector_host: str = os.getenv("DTTRACER_COLLECTOR_HOST", "localhost")
+        self.collector_udp_port: int = int(os.getenv("DTTRACER_COLLECTOR_UDP_PORT", "9000"))
+        
+        # Transport settings
+        self.transport_type: str = os.getenv("DTTRACER_TRANSPORT", "http")
 
-# --- Tracing Configuration ---
-# The sampling rate for traces (0.0 to 1.0).
-# A value of 1.0 means all traces are recorded.
-SAMPLING_RATE = float(os.environ.get("DTTRACER_SAMPLING_RATE", "1.0"))
+        # UI settings
+        self.web_ui_host: str = os.getenv("DTTRACER_WEB_HOST", "0.0.0.0")
+        self.web_ui_port: int = int(os.getenv("DTTRACER_WEB_PORT", "8080"))
 
-# --- Logging Configuration ---
-# Log level for the dttracer library.
-LOG_LEVEL = os.environ.get("DTTRACER_LOG_LEVEL", "INFO").upper()
 
-# Ensure the .dttracer directory exists
-def ensure_dttracer_dir():
-    DTTRACER_DIR.mkdir(parents=True, exist_ok=True)
+# A global settings instance, initialized on first import.
+_settings: Optional[Settings] = None
+
+def get_settings() -> Settings:
+    """Returns the singleton settings instance."""
+    global _settings
+    if _settings is None:
+        _settings = Settings()
+    return _settings

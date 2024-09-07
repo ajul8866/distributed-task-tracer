@@ -1,80 +1,109 @@
-"""Core tracing functionality for dttracer."""
+"""Core tracing logic to create and manage spans."""
 
-import os
-import time
 import uuid
-from typing import Optional, Dict, Any
+import time
+import threading
+import atexit
+from typing import Dict, Optional, Any
 
-from .context import SpanContext, get_current_context
+from .context import Context, get_current_context, set_current_context
+from .span import Span
 from .settings import get_settings
+from .transport import HttpTransport, UdpTransport, TransportError
 
 
-class Span:
-    """Represents a single operation within a trace."""
+class Tracer:
+    """The main tracer class responsible for creating, managing, and exporting spans."""
 
-    def __init__(self, name: str, context: Optional[SpanContext] = None):
-        self.name = name
-        self.context = context or SpanContext()
-        self.start_time = time.time()
-        self.end_time: Optional[float] = None
-        self.tags: Dict[str, Any] = {}
-        self.logs: list = []
+    def __init__(self):
+        self._spans: Dict[str, Span] = {}
+        self._lock = threading.Lock()
+        self._transport = self._init_transport()
+        # Register flush_and_close to be called on interpreter exit
+        atexit.register(self.flush_and_close)
 
-    def set_tag(self, key: str, value: Any) -> 'Span':
-        """Adds a tag to the span."""
-        self.tags[key] = value
-        return self
-
-    def log(self, message: str, level: str = 'info') -> 'Span':
-        """Adds a log message to the span."""
-        self.logs.append({'message': message, 'level': level, 'timestamp': time.time()})
-        return self
-
-    def finish(self) -> None:
-        """Marks the span as finished and sends it to the collector."""
-        if self.end_time is None:
-            self.end_time = time.time()
-
+    def _init_transport(self):
+        """Initializes the transport based on settings."""
         settings = get_settings()
-        if settings.collector_endpoint:
-            self._send_span()
+        transport_type = settings.transport_type.lower()
+        if transport_type == "http":
+            return HttpTransport()
+        elif transport_type == "udp":
+            return UdpTransport()
+        else:
+            raise ValueError(f"Unknown transport type: {transport_type}")
 
-    def _send_span(self) -> None:
-        """Placeholder for sending the span data to a collector."""
-        # In a full implementation, this would serialize and send the span
-        # to the configured collector endpoint (e.g., via HTTP or gRPC).
-        print(f"[dttracer] Span to be sent: {self.to_dict()}")
+    def start_span(
+        self,
+        operation_name: str,
+        parent_span: Optional[Span] = None,
+        tags: Optional[Dict[str, Any]] = None,
+    ) -> Span:
+        """Starts a new span.
 
-    def to_dict(self) -> Dict[str, Any]:
-        """Serializes the span to a dictionary."""
-        return {
-            'trace_id': self.context.trace_id,
-            'parent_span_id': self.context.span_id, # This is the span_id of the parent
-            'span_id': self.context.span_id,
-            'name': self.name,
-            'start_time': self.start_time,
-            'end_time': self.end_time,
-            'duration': (self.end_time - self.start_time) if self.end_time else None,
-            'tags': self.tags,
-            'logs': self.logs,
-            'hostname': os.uname().nodename,
-        }
+        Args:
+            operation_name: The name of the operation being traced.
+            parent_span: The parent span if this is a child operation.
+            tags: A dictionary of tags to attach to the span.
 
-    def __enter__(self):
-        return self
+        Returns:
+            The newly created and started Span object.
+        """
+        context = get_current_context()
+        trace_id = context.trace_id if context else str(uuid.uuid4())
+        parent_span_id = parent_span.span_id if parent_span else context.span_id
 
-    def __exit__(self, exc_type, exc_val, exc_tb):
-        if exc_type is not None:
-            self.set_tag('error', True)
-            self.log(f'Exception: {exc_val}', level='error')
-        self.finish()
+        new_span = Span(
+            trace_id=trace_id,
+            parent_span_id=parent_span_id,
+            operation_name=operation_name,
+            tags=tags,
+        )
+
+        with self._lock:
+            self._spans[new_span.span_id] = new_span
+
+        # Update the context for the current thread
+        set_current_context(Context(trace_id=trace_id, span_id=new_span.span_id))
+        return new_span
+
+    def finish_span(self, span: Span, error: Optional[Exception] = None):
+        """Finishes a span and schedules it for export.
+
+        Args:
+            span: The span to finish.
+            error: An optional exception object if the operation failed.
+        """
+        span.finish(error)
+
+        # In a real system, this would be sent to a background queue to avoid blocking.
+        # For this example, we send it directly.
+        try:
+            self._transport.send(span.serialize())
+        except TransportError as e:
+            print(f"dttracer: Failed to send span: {e}") # Placeholder for proper logging
+
+        with self._lock:
+            self._spans.pop(span.span_id, None)
+
+    def flush_and_close(self):
+        """Ensures all buffered spans are sent and closes the transport."""
+        # This is a simple implementation. A robust version would handle in-flight spans.
+        print("dttracer: Flushing and closing tracer.")
+        if hasattr(self, '_transport'):
+            self._transport.close()
 
 
-def start_span(name: str) -> Span:
-    """Starts a new span, inheriting context if available."""
-    parent_context = get_current_context()
-    if parent_context:
-        new_context = SpanContext(trace_id=parent_context.trace_id)
-    else:
-        new_context = SpanContext()
-    return Span(name, context=new_context)
+# A global tracer instance
+_global_tracer: Optional[Tracer] = None
+_tracer_lock = threading.Lock()
+
+
+def get_tracer() -> Tracer:
+    """Returns a singleton tracer instance."""
+    global _global_tracer
+    if _global_tracer is None:
+        with _tracer_lock:
+            if _global_tracer is None:
+                _global_tracer = Tracer()
+    return _global_tracer
