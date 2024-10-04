@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=61.0"]
+requires = ["setuptools>=61.0", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -19,7 +19,25 @@ classifiers = [
 dependencies = [
     "click",
     "rich",
-    "flask",
-    "requests",
-    "psutil",
+    "starlette",
+    "uvicorn",
 ]
+
+[project.optional-dependencies]
+dev = [
+    "pytest",
+    "black",
+    "mypy",
+    "ruff",
+]
+
+[project.scripts]
+dttracer = "dttracer.cli:main"
+
+[project.urls]
+"Homepage" = "https://github.com/your-username/distributed-task-tracer"
+"Bug Tracker" = "https://github.com/your-username/distributed-task-tracer/issues"
+
+[tool.ruff]
+line-length = 88
+select = ["E", "F", "I", "N", "UP"]

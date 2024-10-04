@@ -1,34 +1,13 @@
-"""distributed-task-tracer: A toolkit for tracing CLI task pipelines.
+"""Distributed Task Tracer: A toolkit for tracing CLI-based pipelines."""
 
-This library provides the core instrumentation capabilities for tracing
-execution flows across multiple processes and machines.
+__version__ = "0.1.0"
 
-Example Usage:
-    from dttracer import Tracer
-
-    # Initialize the tracer for your service/application.
-    tracer = Tracer("my-awesome-cli-tool")
-
-    # Use the context manager for simple, automatic span management.
-    with tracer.start_as_current_span("process-data") as span:
-        span.set_tag("user.id", 123)
-        # ... your application logic here ...
-
-    # For more complex or manual control:
-    # span = tracer.start_span("manual-operation")
-    # try:
-    #     # ... do work ...
-    #     tracer.finish_span(span)
-    # except Exception as e:
-    #     tracer.finish_span(span, status=SpanStatus.ERROR)
-    #     raise
-"""
-
-from .span import Span, SpanStatus
+from .context import Context
+from .span import Span
 from .tracer import Tracer
 
 __all__ = [
-    "Tracer",
+    "Context",
     "Span",
-    "SpanStatus",
+    "Tracer",
 ]
