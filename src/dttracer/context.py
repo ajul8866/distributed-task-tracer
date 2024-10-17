@@ -1,81 +1,85 @@
-"""Context management for dttracer.
+import os
+from contextlib import contextmanager
+from uuid import uuid4
+from typing import Dict, Any, Optional
 
-This module provides a thread-local context for managing the current
-trace and span IDs. This allows for automatic context propagation
-within a single process, making manual instrumentation easier.
-"""
+_local = {}
+_propagated_headers = {}
 
-import contextlib
-import threading
-import uuid
-from typing import Generator, Optional
-
-# A thread-local storage for context data
-_context_local = threading.local()
-
-
-class SpanContext:
-    """Represents the context for a trace and a specific span within it."""
-
-    def __init__(self, trace_id: Optional[str] = None, span_id: Optional[str] = None):
-        self.trace_id = trace_id or str(uuid.uuid4())
-        self.span_id = span_id or str(uuid.uuid4())
-
-    def __repr__(self) -> str:
-        return f"SpanContext(trace_id='{self.trace_id}', span_id='{self.span_id}')"
-
-    @classmethod
-    def from_headers(cls, headers: dict) -> 'SpanContext':
-        """Extracts a SpanContext from a dictionary of headers."""
-        trace_id = headers.get('x-trace-id')
-        span_id = headers.get('x-parent-span-id')
-        if trace_id:
-            return cls(trace_id=trace_id, span_id=span_id)
-        return cls()
-
-    def to_headers(self) -> dict:
-        """Serializes the SpanContext into a dictionary of headers."""
-        return {
-            'x-trace-id': self.trace_id,
-            'x-parent-span-id': self.span_id,
-        }
-
-
-def get_current_context() -> Optional[SpanContext]:
-    """Returns the current SpanContext from thread-local storage."""
-    return getattr(_context_local, 'context', None)
-
-
-def set_current_context(context: SpanContext) -> None:
-    """Sets the current SpanContext in thread-local storage."""
-    _context_local.context = context
-
-
-@contextlib.contextmanager
-def start_span_context(name: str) -> Generator[SpanContext, None, None]:
-    """A context manager to manage the lifecycle of a span.
-
-    It creates a new SpanContext, setting it as the current active
-    context. If a parent context already exists, the new context will
-    inherit its trace_id.
-
-    Args:
-        name: A descriptive name for the new span.
-
-    Yields:
-        The newly created SpanContext.
-    """
-    parent_context = get_current_context()
-
-    if parent_context:
-        new_context = SpanContext(trace_id=parent_context.trace_id)
-    else:
-        new_context = SpanContext()
+@contextmanager
+def start_span(name: str, parent_span_id: Optional[str] = None):
+    trace_id = get_trace_id()
+    span_id = str(uuid4())
+    parent_span_id = parent_span_id or get_current_span_id()
     
-    set_current_context(new_context)
+    context = {
+        'name': name,
+        'trace_id': trace_id,
+        'span_id': span_id,
+        'parent_span_id': parent_span_id,
+    }
+    
+    push_context(context)
     try:
-        yield new_context
+        yield context
     finally:
-        # In a real implementation, this would send the span data.
-        # Here, we just restore the parent context.
-        set_current_context(parent_context)
+        pop_context()
+
+def push_context(context: Dict[str, Any]):
+    _local.setdefault('stack', []).append(context)
+
+def pop_context() -> Optional[Dict[str, Any]]:
+    return _local.get('stack', []).pop() if _local.get('stack') else None
+
+def get_current_span_id() -> Optional[str]:
+    stack = _local.get('stack')
+    if stack:
+        return stack[-1]['span_id']
+    return None
+
+def get_trace_id() -> str:
+    stack = _local.get('stack')
+    if stack:
+        return stack[0]['trace_id']
+    return str(uuid4())
+
+def inject_headers(headers: Dict[str, str]):
+    trace_id = get_trace_id()
+    span_id = get_current_span_id()
+    if trace_id and span_id:
+        headers['X-Trace-Id'] = trace_id
+        headers['X-Parent-Span-Id'] = span_id
+    return headers
+
+def extract_headers(headers: Dict[str, str]):
+    trace_id = headers.get('X-Trace-Id')
+    parent_span_id = headers.get('X-Parent-Span-Id')
+    
+    if trace_id and parent_span_id:
+        context = {
+            'trace_id': trace_id,
+            'span_id': str(uuid4()),
+            'parent_span_id': parent_span_id,
+        }
+        push_context(context)
+    return context
+
+def serialize_context() -> str:
+    context = {
+        'trace_id': get_trace_id(),
+        'parent_span_id': get_current_span_id()
+    }
+    return f"{context['trace_id']}:{context['parent_span_id']}"
+
+def deserialize_context(context_str: str):
+    parts = context_str.split(':')
+    if len(parts) == 2:
+        trace_id, parent_span_id = parts
+        context = {
+            'trace_id': trace_id,
+            'span_id': str(uuid4()),
+            'parent_span_id': parent_span_id,
+        }
+        push_context(context)
+        return context
+    return {}
