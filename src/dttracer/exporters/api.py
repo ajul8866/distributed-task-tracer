@@ -1,71 +1,95 @@
-"""API exporter for sending trace data to external systems.
-
-This module provides functionality to send trace data to an external
-HTTP API endpoint, enabling integration with third-party monitoring
-and observability platforms.
-"""
-
+"""Exporter for sending span data to a remote API endpoint."""
 import json
-from typing import Any, Dict
-import urllib.request
-import urllib.error
+import time
+import traceback
+import uuid
+from pathlib import Path
 
-from .base import BaseExporter
+from ..settings import settings
+from .base import Exporter
+from ..span import Span
 
 
-class APIExporter(BaseExporter):
-    """Exports trace data to a configured API endpoint."""
+class APIExporter(Exporter):
+    """Sends trace data to a remote HTTP API endpoint for analysis."""
 
-    def __init__(self, api_url: str, headers: Dict[str, str] | None = None):
-        """Initialize the exporter with an API endpoint and optional headers.
+    def __init__(self, endpoint: str | None = None):
+        self.endpoint = endpoint or settings.API_EXPORT_ENDPOINT
+        self._buffer: list[Span] = []
 
-        Args:
-            api_url: The full URL of the API endpoint to which data will be sent.
-            headers: A dictionary of HTTP headers to include with the request.
+    def export(self, span: Span):
+        self._buffer.append(span)
+        # In a real implementation, we would send this data.
+        # For now, we'll simulate an API call.
+        if settings.DEBUG:
+            self._simulate_api_send(self._buffer)
+            self._buffer.clear()
+
+    def _simulate_api_send(self, spans: list[Span]):
+        """Simulates sending data to an API endpoint for debugging."""
+        print(f"--- Simulating API Export to {self.endpoint} ---")
+        for span in spans:
+            payload = {
+                "trace_id": span.context.trace_id,
+                "span_id": span.context.span_id,
+                "parent_span_id": span.context.parent_span_id,
+                "operation_name": span.operation_name,
+                "start_time": span.start_time,
+                "end_time": span.end_time,
+                "duration_ms": span.duration_ms,
+                "status": span.status.name,
+                "tags": span.tags,
+                "logs": self._scrape_and_correlate_logs(span),
+            }
+            # A real implementation would use requests.post(self.endpoint, json=payload)
+            print(f"Payload: {json.dumps(payload, indent=2)}")
+        print("--- End Simulation ---")
+
+    def _scrape_and_correlate_logs(self, span: Span) -> list[dict]:
         """
-        super().__init__("api")
-        self.api_url = api_url
-        self.headers = headers or {}
-        self._setup_default_headers()
-
-    def _setup_default_headers(self):
-        """Ensures the 'Content-Type' header is set to 'application/json'."""
-        if "Content-Type" not in self.headers:
-            self.headers["Content-Type"] = "application/json"
-
-    def export(self, data: Dict[str, Any]):
-        """Send trace data to the configured API endpoint.
-
-        Serializes the provided dictionary to a JSON string and sends it
-        as the body of a POST request.
-
-        Args:
-            data: A dictionary containing the trace data to be exported.
-
-        Raises:
-            urllib.error.URLError: If a network error occurs during the request.
+        Scrapes log files for entries corresponding to the span's duration.
+        This is a placeholder for a more sophisticated log aggregation system.
         """
-        json_data = json.dumps(data).encode("utf-8")
-
-        req = urllib.request.Request(
-            self.api_url,
-            data=json_data,
-            headers=self.headers,
-            method="POST",
-        )
+        correlated_logs = []
+        log_file = settings.get("LOG_FILE_PATH", "/tmp/application.log")
+        if not Path(log_file).exists():
+            return correlated_logs
 
         try:
-            with urllib.request.urlopen(req) as response:
-                if not (200 <= response.getcode() < 300):
-                    response_body = response.read().decode("utf-8")
-                    raise urllib.error.URLError(
-                        f"API request failed with status {response.getcode()}: {response_body}"
-                    )
-        except urllib.error.URLError as e:
-            # This exception could be logged or handled by the calling code.
-            # For now, we re-raise it to make failures explicit.
-            raise e
+            with open(log_file, "r") as f:
+                for line in f:
+                    # Simple correlation: check if timestamp is within span's duration
+                    # A real system would use structured logs (JSON) with trace IDs.
+                    log_entry = self._parse_log_line(line)
+                    if log_entry and self._is_log_in_span(log_entry, span):
+                        correlated_logs.append(log_entry)
+        except IOError as e:
+            span.set_tag("error", "log_scrape_failed")
+            span.set_tag("error.details", str(e))
+            return []
+        return correlated_logs
 
-    def __repr__(self) -> str:
-        """Return a string representation of the API exporter."""
-        return f"APIExporter(api_url='{self.api_url}')"
+    def _parse_log_line(self, line: str) -> dict | None:
+        """Parses a single log line into a structured dictionary."""
+        try:
+            # Example format: 2023-10-27 10:00:05,123 - INFO - MyComponent - A log message.
+            parts = line.strip().split(" - ", 3)
+            if len(parts) < 4:
+                return None
+            timestamp_str, level, component, message = parts
+            return {
+                "timestamp": timestamp_str,
+                "level": level,
+                "component": component,
+                "message": message,
+            }
+        except Exception:
+            return None
+
+    def _is_log_in_span(self, log_entry: dict, span: Span) -> bool:
+        """Checks if a log entry's timestamp is within the span's timeframe."""
+        # This requires parsing timestamps from logs and comparing to span times.
+        # This is a simplified placeholder.
+        # A robust implementation would need a proper date/time parsing library.
+        # For now, we'll just correlate by operation name for demonstration.
+        return span.operation_name in log_entry.get("message", "")

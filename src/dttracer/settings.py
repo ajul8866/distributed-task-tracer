@@ -1,32 +1,34 @@
-"""Global configuration and settings for dttracer."""
-
+"""Central configuration management for dttracer."""
 import os
-from typing import Optional
+from functools import lru_cache
+from typing import Any
 
 
 class Settings:
-    """Holds configuration settings for the tracer and UI."""
+    """Loads and stores configuration settings from environment variables."""
 
     def __init__(self):
-        # Collector settings
-        self.collector_endpoint: str = os.getenv("DTTRACER_COLLECTOR_ENDPOINT", "http://localhost:8000/ingest")
-        self.collector_host: str = os.getenv("DTTRACER_COLLECTOR_HOST", "localhost")
-        self.collector_udp_port: int = int(os.getenv("DTTRACER_COLLECTOR_UDP_PORT", "9000"))
-        
-        # Transport settings
-        self.transport_type: str = os.getenv("DTTRACER_TRANSPORT", "http")
+        self.DEBUG: bool = os.getenv("DTTRACER_DEBUG", "false").lower() == "true"
+        self.API_EXPORT_ENDPOINT: str = os.getenv(
+            "DTTRACER_API_ENDPOINT", "https://api.dttracer.example.com/v1/traces"
+        )
+        self.LOG_FILE_PATH: str = os.getenv("DTTRACER_LOG_FILE", "/tmp/application.log")
+        self._extra: dict[str, Any] = {}
 
-        # UI settings
-        self.web_ui_host: str = os.getenv("DTTRACER_WEB_HOST", "0.0.0.0")
-        self.web_ui_port: int = int(os.getenv("DTTRACER_WEB_PORT", "8080"))
+    def get(self, key: str, default: Any | None = None) -> Any:
+        """Get a configuration value by key."""
+        return self._extra.get(key, default)
+
+    def set(self, key: str, value: Any):
+        """Set a configuration value by key."""
+        self._extra[key] = value
 
 
-# A global settings instance, initialized on first import.
-_settings: Optional[Settings] = None
-
+@lru_cache(maxsize=None)
 def get_settings() -> Settings:
-    """Returns the singleton settings instance."""
-    global _settings
-    if _settings is None:
-        _settings = Settings()
-    return _settings
+    """Return a singleton instance of the settings."""
+    return Settings()
+
+
+# A global settings instance for easy access
+settings = get_settings()
