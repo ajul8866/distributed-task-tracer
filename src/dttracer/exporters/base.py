@@ -1,28 +1,25 @@
-"""Defines the base class for all exporters."""
+"""
+Base class for trace exporters.
+
+Exporters are responsible for sending finished spans to a backend
+for storage, analysis, and visualization. This module defines the
+abstract interface that all exporters must implement.
+"""
+
 from abc import ABC, abstractmethod
 from typing import List
-
-from dttracer.span import Span
+from ..span import Span
 
 
 class Exporter(ABC):
-    """Abstract base class for exporting span data."""
+    """Abstract base class for all span exporters."""
 
     @abstractmethod
     def export(self, spans: List[Span]) -> None:
-        """Exports a list of finished spans.
+        """
+        Exports a batch of spans.
 
         Args:
-            spans: A list of finished Span objects to be exported.
-        """
-        pass
-
-    @abstractmethod
-    def shutdown(self) -> None:
-        """Shuts down the exporter.
-        
-        This method is called when the tracer is being shut down and
-        provides an opportunity to flush any buffered data and close
-        connections.
+            spans: A list of finished spans to be exported.
         """
         pass
