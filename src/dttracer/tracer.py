@@ -1,112 +1,70 @@
-"""Core tracing logic for the dttracer library."""
-
 import os
 import uuid
-import logging
-from typing import Optional, Dict, Any
+import subprocess
+import signal
+from .span import Span
+from .context import Context, DT_TRACER_ID_HEADER
+from .exporters import get_exporter
 
-from dttracer.span import Span, SpanKind, SpanStatus
-from dttracer.context import SpanContext, _CURRENT_CONTEXT
-from dttracer.transport import NoOpTransport
-from dttracer.settings import TRACED_SPAN_KINDS
-
-log = logging.getLogger(__name__)
-
+# The name of the environment variable used to propagate the trace ID.
+# Can be imported by other parts of the library for consistent naming.
+TRACER_ID_ENV_VAR = 'DT_TRACER_ID'
 
 class Tracer:
-    """Manages the creation and lifecycle of spans.
+    def __init__(self, name="root", trace_id=None):
+        self.name = name
+        self.trace_id = trace_id or str(uuid.uuid4())
+        self.context = Context(trace_id=self.trace_id)
+        self.exit_code = 1  # Default to failure status
+        # The exporter is determined by configuration
+        self.exporter = get_exporter()
 
-    The tracer is the main entry point for creating spans and interacting
-    with the tracing context. It's configured with a transport mechanism to
-    send spans to a collector.
-    """
+    def continue_trace(self, trace_id):
+        """Updates the tracer to use an existing trace ID."""
+        if not isinstance(trace_id, str) or not trace_id:
+             log.warning(f"Invalid trace_id provided: '{trace_id}'. Starting a new trace.")
+             return
+        self.trace_id = trace_id
+        self.context = Context(trace_id=self.trace_id)
+        self.active_trace_id = self.trace_id
 
-    def __init__(self, transport):
-        self.transport = transport
-        self._process_id = str(os.getpid())
+    def start_span(self, name, parent_context=None):
+        return Span(name, self.context, parent_context)
 
-    def reestablish_context(self):
-        """Re-establishes the tracing context from the environment.
+    def finish_span(self, span):
+        span.finish()
+        self.exporter.export(span)
 
-        This is typically used when a child process is spawned by a traced
-        parent process. The parent injects the context into the child's
-        environment variables, and this function will read them to ensure the
-        child continues the same trace.
-        """
-        header = os.environ.get('DTTRACER_TRACE_PARENT')
-        if header:
-            log.debug("Re-establishing trace context from DTTRACER_TRACE_PARENT env var.")
-            new_context = SpanContext.from_header(header)
-            if new_context:
-                # Set the globally active context for this process.
-                _CURRENT_CONTEXT.set(new_context)
+    def run_and_trace(self, command):
+        """Executes a command and traces its execution."""
+        # Create a root span for the entire command execution
+        root_span = self.start_span(self.name)
+        
+        # Propagate context via environment variables
+        env = os.environ.copy()
+        env[TRACER_ID_ENV_VAR] = self.trace_id
 
-    def start_span(
-        self,
-        name: str,
-        kind: SpanKind = SpanKind.INTERNAL,
-        parent_context: Optional[SpanContext] = None,
-        attributes: Optional[Dict[str, Any]] = None
-    ) -> Span:
-        """Starts a new span.
-
-        Args:
-            name: The name of the span, typically the operation name.
-            kind: The type of span (e.g., client, server, internal).
-            parent_context: An optional parent context to associate with this span.
-                           If None, it will use the current active context.
-            attributes: A dictionary of initial attributes to set on the span.
-
-        Returns:
-            A new, active Span object.
-        """
-        if kind not in TRACED_SPAN_KINDS:
-            log.debug(f"Skipping span '{name}' of kind '{kind}' as it's not configured for tracing.")
-            # Return a No-Op span to prevent costly instrumentation
-            return Span(noop=True)
-
-        parent_ctx = parent_context or _CURRENT_CONTEXT.get()
-        trace_id = parent_ctx.trace_id if parent_ctx else str(uuid.uuid4())
-        span_id = str(uuid.uuid4())
-
-        new_context = SpanContext(
-            trace_id=trace_id,
-            span_id=span_id,
-            is_remote=False
-        )
-
-        span = Span(
-            name=name,
-            context=new_context,
-            parent_context=parent_ctx,
-            kind=kind,
-            process_id=self._process_id,
-            attributes=attributes or {}
-        )
-
-        # This makes the span the 'active' one for any subsequent calls
-        _CURRENT_CONTEXT.set(new_context)
-        log.debug(f"Started new span: {name} (trace_id={trace_id}, span_id={span_id})")
-        return span
-
-    def finish_span(self, span: Span, status: SpanStatus = SpanStatus.OK, error: Optional[BaseException] = None):
-        """Finishes a span and sends it to the configured transport."""
-        if span.is_finished:
-            log.warning("Attempted to finish an already finished span.")
-            return
-
-        span.finish(status=status, error=error)
-        self.transport.send(span)
-
-        # If the finished span was the active one, restore the parent context
-        current = _CURRENT_CONTEXT.get()
-        if current and current.span_id == span.context.span_id:
-            if span.parent_context:
-                _CURRENT_CONTEXT.set(span.parent_context)
-            else:
-                _CURRENT_CONTEXT.remove()
-
-    def close(self):
-        """Flushes any pending spans and closes the transport."""
-        log.info("Closing tracer and flushing pending spans.")
-        self.transport.close()
+        # The command can be a string or a list, Popen prefers a list.
+        proc = subprocess.Popen(command, env=env)
+        
+        # This is a simplified example. A real implementation would handle
+        # stdout/stderr capturing, and more complex signal handling.
+        try:
+            while proc.poll() is None:
+                # In a more complex scenario, we could report heartbeats
+                # or intermediate status here.
+                pass
+            self.exit_code = proc.returncode
+            if self.exit_code != 0:
+                root_span.set_error(f"Command failed with exit code {self.exit_code}")
+        except KeyboardInterrupt:
+            proc.send_signal(signal.SIGINT)
+            proc.wait()
+            root_span.set_error("Command interrupted by user (SIGINT)")
+            raise
+        except Exception as e:
+            root_span.set_error(f"Unexpected error during command execution: {e}")
+            raise
+        finally:
+            # Ensure the span is always finished and exported
+            self.finish_span(root_span)
