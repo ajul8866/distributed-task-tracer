@@ -1,85 +1,71 @@
+"""Context management for distributed tracing."""
 import os
-from contextlib import contextmanager
-from uuid import uuid4
-from typing import Dict, Any, Optional
+from typing import Optional
 
-_local = {}
-_propagated_headers = {}
+from .settings import CONTEXT_HEADER_NAME
 
-@contextmanager
-def start_span(name: str, parent_span_id: Optional[str] = None):
-    trace_id = get_trace_id()
-    span_id = str(uuid4())
-    parent_span_id = parent_span_id or get_current_span_id()
-    
-    context = {
-        'name': name,
-        'trace_id': trace_id,
-        'span_id': span_id,
-        'parent_span_id': parent_span_id,
-    }
-    
-    push_context(context)
-    try:
-        yield context
-    finally:
-        pop_context()
 
-def push_context(context: Dict[str, Any]):
-    _local.setdefault('stack', []).append(context)
+class SpanContext:
+    """Holds the context for a specific trace."""
 
-def pop_context() -> Optional[Dict[str, Any]]:
-    return _local.get('stack', []).pop() if _local.get('stack') else None
+    def __init__(self, trace_id: str, span_id: str) -> None:
+        self.trace_id = trace_id
+        self.span_id = span_id
 
-def get_current_span_id() -> Optional[str]:
-    stack = _local.get('stack')
-    if stack:
-        return stack[-1]['span_id']
+    def to_header(self) -> str:
+        """Serialize the context for transport in headers."""
+        return f"{self.trace_id}-{self.span_id}"
+
+    @classmethod
+    def from_header(cls, header: str) -> "SpanContext":
+        """Deserialize the context from a header."""
+        try:
+            trace_id, span_id = header.split("-", 1)
+            return cls(trace_id, span_id)
+        except ValueError:
+            # Fallback for malformed headers
+            return cls("unknown", "unknown")
+
+
+class _ContextVar:
+    """A thread-safe context variable to hold the current span."""
+    # For now, we can use a simple module-level variable.
+    # In a real-world scenario, we might use contextvars (Python 3.7+)
+    # or a threading.local() to ensure isolation across threads.
+
+    def __init__(self):
+        self._value = None
+
+    def set(self, span):
+        self._value = span
+
+    def get(self):
+        return self._value
+
+    def clear(self):
+        self._value = None
+
+
+# Global instance for managing the current span
+context = _ContextVar()
+
+
+def get_current_context() -> Optional[SpanContext]:
+    """Get the trace context from the current environment."""
+    span = context.get()
+    if span:
+        return span.context
+
+    # Fallback to environment variable (e.g., for subprocesses)
+    header = os.getenv(CONTEXT_HEADER_NAME.upper().replace("-", "_"))
+    if header:
+        return SpanContext.from_header(header)
+
     return None
 
-def get_trace_id() -> str:
-    stack = _local.get('stack')
-    if stack:
-        return stack[0]['trace_id']
-    return str(uuid4())
 
-def inject_headers(headers: Dict[str, str]):
-    trace_id = get_trace_id()
-    span_id = get_current_span_id()
-    if trace_id and span_id:
-        headers['X-Trace-Id'] = trace_id
-        headers['X-Parent-Span-Id'] = span_id
-    return headers
-
-def extract_headers(headers: Dict[str, str]):
-    trace_id = headers.get('X-Trace-Id')
-    parent_span_id = headers.get('X-Parent-Span-Id')
-    
-    if trace_id and parent_span_id:
-        context = {
-            'trace_id': trace_id,
-            'span_id': str(uuid4()),
-            'parent_span_id': parent_span_id,
-        }
-        push_context(context)
-    return context
-
-def serialize_context() -> str:
-    context = {
-        'trace_id': get_trace_id(),
-        'parent_span_id': get_current_span_id()
-    }
-    return f"{context['trace_id']}:{context['parent_span_id']}"
-
-def deserialize_context(context_str: str):
-    parts = context_str.split(':')
-    if len(parts) == 2:
-        trace_id, parent_span_id = parts
-        context = {
-            'trace_id': trace_id,
-            'span_id': str(uuid4()),
-            'parent_span_id': parent_span_id,
-        }
-        push_context(context)
-        return context
-    return {}
+def inject_headers(headers: dict) -> None:
+    """Inject the current trace context into a dictionary of headers."""
+    current_context = get_current_context()
+    if current_context:
+        headers[CONTEXT_HEADER_NAME] = current_context.to_header()
