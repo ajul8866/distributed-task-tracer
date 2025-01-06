@@ -1,29 +1,53 @@
 import json
 import logging
+from typing import Any, Dict
+
 import requests
 
-from .base import Exporter, Span
+from dttracer.exporters.base import ExporterBase
+from dttracer.settings import CollectorSettings
 
 logger = logging.getLogger(__name__)
 
 
-class APIExporter(Exporter):
-    def __init__(self, endpoint_url: str, api_key: str | None = None):
-        self.endpoint_url = endpoint_url
-        self.api_key = api_key
+class APIExporter(ExporterBase):
+    def __init__(self, settings: CollectorSettings):
+        super().__init__(settings)
+        self.endpoint = settings.collector_api_endpoint
+        self.api_key = settings.collector_api_key
         self.session = requests.Session()
-        if api_key:
-            self.session.headers.update({'Authorization': f'Bearer {api_key}'})
 
-    def export(self, span: Span):
-        """Sends a span to the configured API endpoint."""
-        payload = span.to_dict()
+    def export(self, data: Dict[str, Any]):
+        if not self.endpoint:
+            logger.warning(
+                "API exporter endpoint not configured. Skipping export."
+            )
+            return
+
+        headers = {
+            "Content-Type": "application/json",
+            "X-API-KEY": self.api_key,
+        }
         try:
             response = self.session.post(
-                self.endpoint_url,
-                json=payload,
-                timeout=5,
+                self.endpoint,
+                data=json.dumps(data),
+                headers=headers,
+                timeout=self.settings.http_timeout,
             )
             response.raise_for_status()
         except requests.exceptions.RequestException as e:
-            logger.error("Failed to send span to %s: %s", self.endpoint_url, e)
+            logger.error(
+                "Failed to export data to API at %s: %s",
+                self.endpoint,
+                e,
+            )
+        except json.JSONEncodeError as e:
+            logger.error(
+                "Failed to encode data to JSON for API export: %s", e
+            )
+        except Exception as e:
+            # Catch any other unexpected exceptions during export
+            logger.error(
+                "An unexpected error occurred during API export: %s", e
+            )
