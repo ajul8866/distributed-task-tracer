@@ -1,43 +1,21 @@
-[build-system]
-requires = ["setuptools>=61.0", "wheel"]
-build-backend = "setuptools.build_meta"
-
 [project]
 name = "distributed-task-tracer"
 version = "0.1.0"
-authors = [
-  { name="Your Name", email="you@example.com" },
-]
 description = "A distributed tracing and debugging toolkit for CLI-based task pipelines and workflows."
 readme = "README.md"
 requires-python = ">=3.8"
+license = { text = "MIT" }
+authors = [
+    { name = "Your Name", email = "you@example.com" },
+]
 classifiers = [
     "Programming Language :: Python :: 3",
     "License :: OSI Approved :: MIT License",
     "Operating System :: OS Independent",
 ]
 dependencies = [
-    "click",
-    "rich",
-    "starlette",
-    "uvicorn",
+    "urwid",
 ]
 
 [project.optional-dependencies]
-dev = [
-    "pytest",
-    "black",
-    "mypy",
-    "ruff",
-]
-
-[project.scripts]
-dttracer = "dttracer.cli:main"
-
-[project.urls]
-"Homepage" = "https://github.com/your-username/distributed-task-tracer"
-"Bug Tracker" = "https://github.com/your-username/distributed-task-tracer/issues"
-
-[tool.ruff]
-line-length = 88
-select = ["E", "F", "I", "N", "UP"]
+web = ["flask", "plotly"]
