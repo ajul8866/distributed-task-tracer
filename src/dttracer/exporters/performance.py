@@ -1,65 +1,74 @@
-"""
-Exporters for performance and profiling metrics.
+"""Performance Metrics Exporter
 
-This module provides exporters for sending performance data,
-such as function execution time and memory usage, to an
-external analysis backend.
+Collects and exports performance metrics from spans,
+calculating timings, and identifying slow operations.
 """
 
 import time
-from typing import Any, Dict
+from collections import defaultdict
+from typing import Dict, List, Any
 
-from ..span import Span
 from .base import BaseExporter
+from ..span import Span
 
 
-class PerformanceExporter(BaseExporter):
-    """Exports performance data for each span."""
+class PerformanceMetricsExporter(BaseExporter):
+    """Exports performance metrics calculated from spans."""
 
-    def __init__(self, endpoint: str):
-        """Initializes the exporter with a collector endpoint.
-
-        Args:
-            endpoint: The URL of the performance metrics collector.
-        """
-        self.endpoint = endpoint
-        # In a real implementation, this would setup a connection pool,
-        # batching logic, or an async client.
-        print(f"Performance exporter initialized for endpoint: {endpoint}")
+    def __init__(self):
+        self.metrics: Dict[str, List[float]] = defaultdict(list)
+        self.span_counts: Dict[str, int] = defaultdict(int)
 
     def export(self, span: Span):
-        """Exports the performance data from a finished span.
-
-        This method extracts duration and calculates other performance
-        metrics before sending them.
-        """
-        if not span.end_time or not span.start_time:
-            # Cannot calculate performance for incomplete spans
+        """Collects performance data from a completed span."""
+        if not span.end_time:
+            # Do not export incomplete spans
             return
 
-        duration_ms = (span.end_time - span.start_time) * 1000
+        duration = span.end_time - span.start_time
+        operation_name = span.operation_name
 
-        # This is a placeholder for more complex metric extraction.
-        payload = {
-            "trace_id": span.trace_id,
-            "span_id": span.span_id,
-            "parent_span_id": span.parent_span_id,
-            "operation_name": span.operation_name,
-            "start_time": span.start_time,
-            "end_time": span.end_time,
-            "duration_ms": duration_ms,
-            "service_name": span.service_name,
-            "resource": span.resource,
-            "tags": span.tags,
-        }
-        
-        # Placeholder for sending data.
-        # This could involve an HTTP POST request, a gRPC call, or sending
-        # to a message queue.
-        print(f"[PERF EXPORTER] Sending payload for span {span.span_id}: {payload}")
+        # Record duration
+        self.metrics[operation_name].append(duration)
+        self.span_counts[operation_name] += 1
 
-    def close(self):
-        """Closes the exporter and flushes any remaining data."""
-        # In a real implementation, this would ensure all buffered spans
-        # are sent before shutdown.
-        print("[PERF EXPORTER] Closing and flushing.")
+        # If the span has tags, log them as potential performance factors
+        if span.tags:
+            print(f"[PerfExporter] Span '{span.span_id}' ({operation_name}) tags: {span.tags}")
+
+    def get_summary(self) -> Dict[str, Any]:
+        """Returns a summary of collected performance metrics."""
+        summary = {}
+        for op_name, durations in self.metrics.items():
+            count = len(durations)
+            total_time = sum(durations)
+            avg_time = total_time / count if count > 0 else 0
+            max_time = max(durations) if durations else 0
+            min_time = min(durations) if durations else 0
+
+            summary[op_name] = {
+                "count": self.span_counts[op_name],
+                "total_time_seconds": total_time,
+                "avg_time_seconds": avg_time,
+                "max_time_seconds": max_time,
+                "min_time_seconds": min_time,
+            }
+
+        return summary
+
+    def print_summary(self):
+        """Prints the performance summary to the console."""
+        summary = self.get_summary()
+        if not summary:
+            print("No performance metrics to report.")
+            return
+
+        print("\n--- Performance Metrics Summary ---")
+        for op_name, stats in summary.items():
+            print(f"Operation: {op_name}")
+            print(f"  Count: {stats['count']}")
+            print(f"  Total Time: {stats['total_time_seconds']:.4f}s")
+            print(f"  Avg Time: {stats['avg_time_seconds']:.4f}s")
+            print(f"  Max Time: {stats['max_time_seconds']:.4f}s")
+            print(f"  Min Time: {stats['min_time_seconds']:.4f}s")
+            print("-" * 20)
