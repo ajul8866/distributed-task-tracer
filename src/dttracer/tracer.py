@@ -1,70 +1,118 @@
-import os
-import uuid
-import subprocess
-import signal
-from .span import Span
-from .context import Context, DT_TRACER_ID_HEADER
-from .exporters import get_exporter
+"""Core tracing functionality for dttracer.
 
-# The name of the environment variable used to propagate the trace ID.
-# Can be imported by other parts of the library for consistent naming.
-TRACER_ID_ENV_VAR = 'DT_TRACER_ID'
+This module provides the main `Tracer` class, which is the primary
+interface for creating spans and managing trace context.
+
+The `get_tracer` function provides a singleton-like access to the
+active tracer instance.
+"""
+
+import logging
+import uuid
+from typing import Any, Dict, Optional
+
+from dttracer import context, settings
+from dttracer.exporters.base import BaseExporter
+from dttracer.span import Span
+
+log = logging.getLogger(__name__)  # pylint: disable=invalid-name
+
 
 class Tracer:
-    def __init__(self, name="root", trace_id=None):
-        self.name = name
-        self.trace_id = trace_id or str(uuid.uuid4())
-        self.context = Context(trace_id=self.trace_id)
-        self.exit_code = 1  # Default to failure status
-        # The exporter is determined by configuration
-        self.exporter = get_exporter()
+    """Manages the creation and lifecycle of spans within a trace."""
 
-    def continue_trace(self, trace_id):
-        """Updates the tracer to use an existing trace ID."""
-        if not isinstance(trace_id, str) or not trace_id:
-             log.warning(f"Invalid trace_id provided: '{trace_id}'. Starting a new trace.")
-             return
-        self.trace_id = trace_id
-        self.context = Context(trace_id=self.trace_id)
-        self.active_trace_id = self.trace_id
+    def __init__(self, exporter: BaseExporter, service_name: Optional[str] = None):
+        """Initialize the Tracer.
 
-    def start_span(self, name, parent_context=None):
-        return Span(name, self.context, parent_context)
+        Args:
+            exporter: An instance of a class derived from BaseExporter to
+                      handle the transmission of span data.
+            service_name: The name of the service being traced.
+        """
+        self.exporter = exporter
+        self.service_name = service_name or settings.get_default('service_name', 'dttracer-service')
+        log.debug("Tracer initialized for service '%s'", self.service_name)
 
-    def finish_span(self, span):
-        span.finish()
+    def start_span(
+        self,
+        operation_name: str,
+        parent: Optional[Span] = None,
+        tags: Optional[Dict[str, Any]] = None,
+    ) -> Span:
+        """Start a new span.
+
+        If a parent is specified, the new span's trace_id will be
+        inherited from it. Otherwise, a new trace_id is generated.
+
+        Args:
+            operation_name: The name of the operation being traced (e.g., a function name).
+            parent: The parent span for this new span.
+            tags: A dictionary of initial tags for the span.
+
+        Returns:
+            The newly created and active Span.
+        """
+        if parent:
+            trace_id = parent.trace_id
+            parent_span_id = parent.span_id
+        else:
+            trace_id = uuid.uuid4().hex
+            parent_span_id = None
+
+        span = Span(
+            operation_name=operation_name,
+            trace_id=trace_id,
+            parent_span_id=parent_span_id,
+            service_name=self.service_name,
+            tags=tags or {},
+        )
+
+        # Use the context manager to set the active span
+        context.set_active_span(span)
+        return span
+
+    def finish_span(self, span: Span) -> None:
+        """Finish a span and send it to the exporter.
+
+        This method should only be called once per span. It is typically
+        called by the span's `finish()` method or its context manager
+        `__exit__`.
+
+        Args:
+            span: The span to finish.
+        """
+        if span.end_time is None:
+            span.finish()
         self.exporter.export(span)
 
-    def run_and_trace(self, command):
-        """Executes a command and traces its execution."""
-        # Create a root span for the entire command execution
-        root_span = self.start_span(self.name)
-        
-        # Propagate context via environment variables
-        env = os.environ.copy()
-        env[TRACER_ID_ENV_VAR] = self.trace_id
 
-        # The command can be a string or a list, Popen prefers a list.
-        proc = subprocess.Popen(command, env=env)
-        
-        # This is a simplified example. A real implementation would handle
-        # stdout/stderr capturing, and more complex signal handling.
-        try:
-            while proc.poll() is None:
-                # In a more complex scenario, we could report heartbeats
-                # or intermediate status here.
-                pass
-            self.exit_code = proc.returncode
-            if self.exit_code != 0:
-                root_span.set_error(f"Command failed with exit code {self.exit_code}")
-        except KeyboardInterrupt:
-            proc.send_signal(signal.SIGINT)
-            proc.wait()
-            root_span.set_error("Command interrupted by user (SIGINT)")
-            raise
-        except Exception as e:
-            root_span.set_error(f"Unexpected error during command execution: {e}")
-            raise
-        finally:
-            # Ensure the span is always finished and exported
-            self.finish_span(root_span)
+_tracer: Optional[Tracer] = None
+
+
+def get_tracer() -> Tracer:
+    """Get the global Tracer instance.
+
+    Initializes a default tracer with a console exporter on the first call.
+
+    Returns:
+        The global Tracer instance.
+    """
+    global _tracer  # pylint: disable=global-statement
+    if _tracer is None:
+        from dttracer.exporters import ConsoleExporter
+
+        _tracer = Tracer(exporter=ConsoleExporter())
+    return _tracer
+
+
+def set_tracer(tracer: Tracer) -> None:
+    """Set the global Tracer instance.
+
+    This allows applications to inject a custom-configured tracer.
+
+    Args:
+        tracer: The Tracer instance to use.
+    """
+    global _tracer  # pylint: disable=global-statement
+    _tracer = tracer
+    log.debug("Global tracer instance has been set.")
