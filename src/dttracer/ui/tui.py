@@ -1,28 +1,24 @@
-import urwid
-from dttracer import collector
+import textual.app
+import textual.widgets
 
-class TuiApp:
-    def __init__(self):
-        self.collector = collector.get_collector()
-        self.span_list = self._build_span_list()
-        self.main_loop = urwid.MainLoop(
-            urwid.Frame(
-                urwid.Padding(self.span_list, left=2, right=2),
-                header=urwid.Text("DTTracer Terminal UI (q to quit)"),
-            ),
-            unhandled_input=self.handle_input,
-        )
 
-    def _build_span_list(self):
-        items = []
-        for span in self.collector.iter_spans():
-            txt = f"{span.trace_id}: {span.operation_name} [{span.duration:.2f}ms]"
-            items.append(urwid.Text(txt))
-        return urwid.ListBox(urwid.SimpleListWalker(items))
+class TuiApp(textual.app.App):
+    """A Terminal UI for visualizing task traces."""
 
-    def handle_input(self, key):
-        if key in ("q", "Q"):
-            raise urwid.ExitMainLoop()
+    CSS_PATH = "tui.tcss"
 
-    def run(self):
-        self.main_loop.run()
+    def on_mount(self) -> None:
+        """Actions to perform when the app is first mounted."""
+        self.title = "dttracer TUI"
+        # Initialize the main content grid
+        self.query_one("#main-grid").focus()
+
+    def compose(self):
+        """Create the initial layout of the TUI."""
+        yield textual.widgets.Header(show_clock=True)
+        with textual.widgets.Vertical(id="main-grid"):
+            yield textual.widgets.Footer()
+
+    def key_q(self):
+        """Exit the application when 'q' is pressed."""
+        self.exit()

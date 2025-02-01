@@ -1,0 +1,6 @@
+/* Stylesheet for the dttracer TUI */
+
+#main-grid {
+    layout: grid;
+    grid-size: 2;
+}
