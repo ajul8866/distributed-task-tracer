@@ -1,122 +1,121 @@
-"""Transport layer for sending span data from instrumented processes."""
-
-import abc
 import json
+import logging
 import socket
 import threading
-from typing import Any, Dict, Optional
+from typing import Callable, Dict, Any, Optional
+from . import settings
 
-import requests
-
-from .settings import get_settings
-from .span import Span
+logger = logging.getLogger(__name__)
 
 
-class TransportError(Exception):
-    """Custom exception for transport-related errors."""
-    pass
+class SpanSender:
+    def __init__(self):
+        self._sock: Optional[socket.socket] = None
+        self._lock = threading.Lock()
+        self._connect()
 
+    def _connect(self):
+        with self._lock:
+            if self._sock:
+                try:
+                    self._sock.close()
+                except OSError:
+                    pass
+            try:
+                self._sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                self._sock.connect(settings.SOCKET_PATH)
+                logger.info(f"Connected to collector at {settings.SOCKET_PATH}")
+            except (FileNotFoundError, ConnectionRefusedError) as e:
+                logger.error(f"Could not connect to collector at {settings.SOCKET_PATH}: {e}")
+                self._sock = None
 
-class Transport(abc.ABC):
-    """Abstract base class for transporting trace data."""
+    def send_span(self, span_data: Dict[str, Any]):
+        if not self._sock:
+            logger.warning("Collector socket not connected. Re-attempting connection.")
+            self._connect()
+            if not self._sock:
+                return
 
-    @abc.abstractmethod
-    def send(self, data: Dict[str, Any]) -> None:
-        """Sends serialized trace data.
-
-        Args:
-            data: A dictionary representing a serialized span.
-        """
-        pass
-
-    @abc.abstractmethod
-    def close(self) -> None:
-        """Closes the transport connection and cleans up resources."""
-        pass
-
-
-class HttpTransport(Transport):
-    """Sends spans to a central collector via an HTTP POST request."""
-
-    def __init__(self, endpoint_url: Optional[str] = None):
-        """Initializes the HTTP transport.
-
-        Args:
-            endpoint_url: The URL of the collector's ingest endpoint.
-                          If None, it's read from the settings.
-        """
-        settings = get_settings()
-        self.endpoint_url = endpoint_url or settings.collector_endpoint
-        if not self.endpoint_url:
-            raise TransportError("Collector endpoint URL is not configured.")
-        
-        # Use a requests.Session for connection pooling and performance
-        self.session = requests.Session()
-        self.session.headers.update({"Content-Type": "application/json"})
-
-    def send(self, data: Dict[str, Any]) -> None:
-        """Sends a single span dictionary to the collector.
-
-        Args:
-            data: The serialized span dictionary.
-        """
         try:
-            response = self.session.post(self.endpoint_url, data=json.dumps(data), timeout=5)
-            response.raise_for_status()
-        except requests.exceptions.RequestException as e:
-            # In a real-world scenario, this would be logged and potentially
-            # queued for retry. For now, we raise an error.
-            raise TransportError(f"Failed to send span: {e}")
+            message = json.dumps(span_data)
+            with self._lock:
+                self._sock.sendall(message.encode('utf-8'))
+        except (ConnectionResetError, BrokenPipeError):
+            logger.warning("Lost connection to collector. Attempting to reconnect.")
+            self._connect()
+        except OSError as e:
+            logger.error(f"Error sending data to collector: {e}")
+            # Invalidate the socket to force a reconnect on the next attempt
+            with self._lock:
+                if self._sock:
+                    self._sock.close()
+                    self._sock = None
+        except (TypeError, json.JSONDecodeError) as e:
+            logger.error(f"Invalid span data, could not encode/send: {e}")
 
-    def close(self) -> None:
-        """Closes the underlying requests.Session."""
-        self.session.close()
+    def close(self):
+        with self._lock:
+            if self._sock:
+                try:
+                    self._sock.close()
+                except OSError:
+                    pass
+                self._sock = None
 
 
-class UdpTransport(Transport):
-    """Sends spans to a collector over UDP for lightweight, non-blocking delivery."""
+class SpanReceiver:
+    def __init__(self, handler: Callable[[Dict[str, Any]], None]):
+        self._handler = handler
+        self._sock: Optional[socket.socket] = None
+        self._running = False
 
-    def __init__(self, host: Optional[str] = None, port: Optional[int] = None):
-        """Initializes the UDP transport.
+    def start(self):
+        self._sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self._sock.bind(settings.SOCKET_PATH)
+        self._sock.listen(1)
+        self._running = True
+        logger.info(f"Collector listening on {settings.SOCKET_PATH}")
+        while self._running:
+            try:
+                conn, _ = self._sock.accept()
+                threading.Thread(target=self._handle_connection, args=(conn,), daemon=True).start()
+            except OSError:
+                # This can happen when the socket is closed
+                logger.info("Receiver socket closed.")
+                break
 
-        Args:
-            host: The collector's hostname or IP address.
-            port: The collector's UDP port.
-        """
-        settings = get_settings()
-        self.host = host or settings.collector_host
-        self.port = port or settings.collector_udp_port
-        if not self.host or not self.port:
-            raise TransportError("Collector host and UDP port are not configured.")
+    def _handle_connection(self, conn: socket.socket):
+        with conn:
+            while self._running:
+                try:
+                    data = conn.recv(4096)
+                    if not data:
+                        break
+                    # We assume one span per message for simplicity,
+                    # but could handle larger frames or delimiters if needed.
+                    try:
+                        span_data = json.loads(data.decode('utf-8'))
+                        if not isinstance(span_data, dict):
+                            raise TypeError("Span data must be a JSON object.")
+                        self._handler(span_data)
+                    except json.JSONDecodeError as e:
+                        logger.error(f"Failed to decode JSON from client: {e}")
+                    except TypeError as e:
+                        logger.error(f"Received malformed data from client: {e}")
+                except ConnectionResetError:
+                    logger.warning("Client disconnected prematurely.")
+                    break
+                except OSError as e:
+                    logger.error(f"Error receiving data: {e}")
+                    break
 
-        # Using a socket in a separate thread to avoid blocking the main application.
-        self._stop_event = threading.Event()
-        self._thread = threading.Thread(target=self._run, daemon=True)
-        self._socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self._thread.start()
-
-    def _run(self) -> None:
-        """The main loop for the UDP sending thread."""
-        while not self._stop_event.is_set():
-            # In a real implementation, this would involve a queue.
-            # For simplicity, this example assumes `send` is called less frequently.
-            self._stop_event.wait(0.1)
-        self._socket.close()
-
-    def send(self, data: Dict[str, Any]) -> None:
-        """Sends a single span dictionary over UDP.
-
-        Args:
-            data: The serialized span dictionary.
-        """
+    def stop(self):
+        self._running = False
+        if self._sock:
+            self._sock.close()
+        # Clean up the socket file
+        import os
         try:
-            message = json.dumps(data).encode('utf-8')
-            self._socket.sendto(message, (self.host, self.port))
-        except (socket.error, TypeError) as e:
-            raise TransportError(f"Failed to send span via UDP: {e}")
-
-    def close(self) -> None:
-        """Signals the thread to stop and closes the socket."""
-        self._stop_event.set()
-        self._thread.join(timeout=2)
-        # The socket is closed in the _run thread upon exiting the loop.
+            os.unlink(settings.SOCKET_PATH)
+        except OSError:
+            pass
