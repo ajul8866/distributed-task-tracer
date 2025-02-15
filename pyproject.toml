@@ -1,21 +1,45 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "distributed-task-tracer"
 version = "0.1.0"
 description = "A distributed tracing and debugging toolkit for CLI-based task pipelines and workflows."
 readme = "README.md"
 requires-python = ">=3.8"
-license = { text = "MIT" }
-authors = [
-    { name = "Your Name", email = "you@example.com" },
-]
 classifiers = [
     "Programming Language :: Python :: 3",
     "License :: OSI Approved :: MIT License",
     "Operating System :: OS Independent",
 ]
+authors = [
+    { name = "John Doe", email = "john.doe@example.com" },
+]
 dependencies = [
-    "urwid",
+    "click",
+    "rich",
+    "textual",
+    "pydantic",
+    "httpx",
 ]
 
 [project.optional-dependencies]
-web = ["flask", "plotly"]
+otel = [
+    "opentelemetry-api ~= 1.21",
+    "opentelemetry-sdk ~= 1.21",
+    "opentelemetry-exporter-otlp-proto-grpc ~= 1.21",
+]
+
+[project.scripts]
+dttracer = "dttracer.cli:main"
+
+[project.urls]
+"Homepage" = "https://github.com/example/distributed-task-tracer"
+"Bug Tracker" = "https://github.com/example/distributed-task-tracer/issues"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-dir]
+"" = "src"
