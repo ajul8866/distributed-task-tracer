@@ -1,57 +1,92 @@
-# stdlib
-import os
 import json
-from typing import Any, Dict
+import asyncio
+from typing import Dict, Any, Callable, Optional
+from datetime import datetime
 
-# 3rd party
-from fastapi import FastAPI
-from fastapi.middleware.cors import CORSMiddleware
+import websockets
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import JSONResponse
+from starlette.websockets import WebSocketState
 
-# local
-from . import __version__
+from .settings import get_settings
 
-APP = FastAPI(title="Distributed Task Tracer", version=__version__)
-APP.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+settings = get_settings()
 
+app = FastAPI()
 
-@APP.get("/api")
-def api() -> JSONResponse:
-    """A static JSON API endpoint for version information and configuration."""
-    # In a real application, this might pull from a configuration file.
-    api_data: Dict[str, Any] = {
-        "version": __version__,
-        "name": "Distributed Task Tracer API",
-        "description": "API for the distributed-task-tracer project.",
-        "configuration": {
-            "log_level": os.getenv("LOG_LEVEL", "INFO"),
-        },
-    }
-    return JSONResponse(content=api_data)
+class ConnectionManager:
+    def __init__(self):
+        # Store active connections by client ID (e.g., 'ui', 'tui')
+        self.active_connections: Dict[str, WebSocket] = {}
+        self.handlers: Dict[str, Callable[[Dict[str, Any]], None]] = {}
 
+    async def connect(self, websocket: WebSocket, client_id: str):
+        await websocket.accept()
+        if client_id in self.active_connections:
+            # If a client with the same ID connects, close the old one.
+            old_ws = self.active_connections.pop(client_id)
+            if old_ws.client_state != WebSocketState.DISCONNECTED:
+                await old_ws.close(code=1008, reason="New client connected with the same ID.")
+        self.active_connections[client_id] = websocket
 
-def mount_ui(app: FastAPI, path: str) -> None:
-    """Mounts the static files for the web UI."""
-    # The UI directory would contain the built frontend application.
-    ui_dir = os.path.join(os.path.dirname(__file__), "ui", "dist")
-    if os.path.exists(ui_dir):
-        app.mount(path, StaticFiles(directory=ui_dir, html=True), name="ui")
-    else:
-        # For development, serve a simple message if the UI is not built.
-        @app.get(path, include_in_schema=False)
-        def placeholder_ui() -> JSONResponse:
-            return JSONResponse(
-                status_code=404,
-                content={"message": "Web UI not built. See README for build instructions."},
-            )
+    def disconnect(self, client_id: str):
+        self.active_connections.pop(client_id, None)
 
+    async def send_personal_message(self, message: str, client_id: str):
+        if client_id in self.active_connections:
+            websocket = self.active_connections[client_id]
+            if websocket.client_state == WebSocketState.CONNECTED:
+                await websocket.send_text(message)
 
-# Mount the UI under the / path when this module is imported.
-mount_ui(APP, "/")
+    async def broadcast(self, message: str):
+        for connection in list(self.active_connections.values()):
+            if connection.client_state == WebSocketState.CONNECTED:
+                try:
+                    await connection.send_text(message)
+                except Exception as e:
+                    print(f"Error sending to websocket: {e}")
+
+manager = ConnectionManager()
+
+def register_websocket_handler(handler_name: str, handler: Callable[[Dict[str, Any]], None]):
+    """Registers a handler for incoming websocket messages."""
+    manager.handlers[handler_name] = handler
+    print(f"Registered handler for '{handler_name}'")
+
+async def notify_frontend(payload: Dict[str, Any]):
+    """Sends a payload to the connected frontend (if any)."""
+    message = json.dumps(payload)
+    # Typically, we broadcast to the 'web' client.
+    await manager.send_personal_message(message, "web")
+
+@app.websocket("/ws/{client_id}")
+async def websocket_endpoint(websocket: WebSocket, client_id: str):
+    await manager.connect(websocket, client_id)
+    try:
+        while True:
+            data = await websocket.receive_text()
+            try:
+                message = json.loads(data)
+                print(f"Received message from {client_id}: {message}")
+
+                # Use a 'type' field in the message to dispatch
+                handler_type = message.get("type")
+                if handler_type and handler_type in manager.handlers:
+                    manager.handlers[handler_type](message)
+                else:
+                    print(f"No handler for message type '{handler_type}'")
+
+            except json.JSONDecodeError:
+                print(f"Received invalid JSON from {client_id}")
+            except Exception as e:
+                print(f"Error handling message from {client_id}: {e}")
+                # Could send an error message back if needed
+                # await websocket.send_text(json.dumps({"error": str(e)}))
+
+    except WebSocketDisconnect:
+        manager.disconnect(client_id)
+        print(f"Client {client_id} disconnected.")
+    except Exception as e:
+        print(f"WebSocket error for client {client_id}: {e}")
+        manager.disconnect(client_id)

@@ -1,27 +1,55 @@
-"""Web User Interface (UI) components for dttracer."""
+"""Web-based user interface for the tracer."""
 
-import logging
+import json
+import asyncio
+from typing import Any, Dict, List
+from datetime import datetime
 
-logger = logging.getLogger(__name__)
+from ..settings import get_settings
+from .. import web_server
+from ..collector import get_collector, Span
+
+settings = get_settings()
+collector = get_collector()
+
+# This function will be called when the web_server.py is imported.
+# It registers this module's `handle_message` function to process incoming
+# messages from the WebSocket client.
+
+def initialize():
+    """Initializes the web UI by registering its message handler."""
+    web_server.register_websocket_handler("ui_request", handle_message)
+    print("Web UI initialized and handler registered.")
 
 
-class WebUI:
-    """Manages the web UI for visualizing traces."""
+def handle_message(message: Dict[str, Any]):
+    """Processes incoming messages from the frontend."""
+    action = message.get("action")
+    request_id = message.get("request_id")
 
-    def __init__(self, host: str, port: int):
-        self.host = host
-        self.port = port
-        self._server = None
+    if action == "get_spans":
+        spans = collector.get_all_spans()
+        # Convert spans to a serializable format
+        spans_data = [span.to_dict() for span in spans]
+        response = {
+            "type": "ui_response",
+            "action": action,
+            "request_id": request_id,
+            "data": spans_data
+        }
+        # Use asyncio to run the async notification function
+        asyncio.create_task(web_server.notify_frontend(response))
+    else:
+        print(f"Unknown action '{action}' in UI request")
 
-    def start(self) -> None:
-        """Start the web UI server."""
-        # The actual server logic remains in web_server.py
-        # This class acts as a placeholder to eventually manage
-        # server state and lifecycle from the UI perspective.
-        logger.info("Placeholder: Web UI starting on %s:%s.", self.host, self.port)
-        print(f"Web UI Placeholder: Please run `dttracer serve` to start the web server.")
-        print(f"Then, navigate to http://{self.host}:{self.port} in your browser.")
 
-    def stop(self) -> None:
-        """Stop the web UI server."""
-        logger.info("Stopping web UI server.")
+def send_span_update(span: Span):
+    """Sends a new or updated span to the frontend."""
+    payload = {
+        "type": "span_update",
+        "data": span.to_dict()
+    }
+    asyncio.create_task(web_server.notify_frontend(payload))
+
+# Call initialize when the module is imported to set up the connection.
+initialize()
