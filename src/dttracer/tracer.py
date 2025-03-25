@@ -1,102 +1,89 @@
-import contextlib
-import logging
+import time
 import uuid
-from typing import Generator, Optional
+import contextlib
+from typing import Optional, Dict, Any
 
-from .context import set_span, current_span, Context
-from .logger import DTTLogHandler
+from dttracer import context
+from dttracer.logger import get_logger
+from dttracer.span import Span
+from dttracer.transport import get_transport
+from dttracer.exporters.base import Exporter
 
-
-# A module-level logger to avoid recursion if the tracer's own logging
-# is configured to use the DTTLogHandler.
-_internal_logger = logging.getLogger(__name__)
-
-
-class Span:
-    """
-    Represents a single operation (a 'span') in a distributed trace.
-
-    A span contains timing information, metadata, and can have a parent span,
-    forming a tree-like structure of operations.
-    """
-    def __init__(self, operation_name: str, parent: Optional['Span'] = None):
-        self.operation_name = operation_name
-        self.span_id = uuid.uuid4()
-        self.parent = parent
-
-        if parent:
-            self.trace_id = parent.trace_id
-            self._context = parent._context.with_span(self)
-        else:
-            self.trace_id = uuid.uuid4()
-            self._context = Context(trace_id=self.trace_id, span_id=self.span_id)
-
-    @property
-    def context(self) -> Context:
-        """Returns the tracing context for this span."""
-        return self._context
-
-    def to_dict(self) -> dict:
-        """Serializes the span's metadata to a dictionary."""
-        return {
-            "operation_name": self.operation_name,
-            "trace_id": str(self.trace_id),
-            "span_id": str(self.span_id),
-            "parent_span_id": str(self.parent.span_id) if self.parent else None,
-        }
-
+logger = get_logger(__name__)
 
 class Tracer:
-    """
-    Main interface for creating and managing spans.
+    def __init__(self, service_name: str, exporter: Optional[Exporter] = None):
+        self.service_name = service_name
+        self.exporter = exporter
+        self._transport = get_transport()
+        logger.info(f"Tracer initialized for service: {self.service_name}")
 
-    The `Tracer` is the entry point for creating new spans. It provides a
-    context manager `start_span` to automatically manage the lifecycle of a span
-    and its associated context.
-    """
-    def __init__(self):
-        self._handlers = []
-        # Add the default console logger
-        console_handler = logging.StreamHandler()
-        formatter = logging.Formatter(
-            '%(asctime)s - %(name)s - %(levelname)s - [%(dttracer_trace_id)s:%(dttracer_span_id)s] - %(message)s'
+    def start_span(
+        self,
+        operation_name: str,
+        parent_id: Optional[str] = None,
+        tags: Optional[Dict[str, Any]] = None,
+        start_time: Optional[float] = None,
+    ) -> Span:
+        trace_id = context.get_trace_id() or str(uuid.uuid4())
+        span_id = str(uuid.uuid4())
+        parent_id = parent_id or context.get_span_id()
+
+        if start_time is None:
+            start_time = time.time()
+
+        span = Span(
+            trace_id=trace_id,
+            span_id=span_id,
+            parent_id=parent_id,
+            operation_name=operation_name,
+            start_time=start_time,
+            tags=tags or {},
+            service_name=self.service_name,
         )
-        console_handler.setFormatter(formatter)
-        self._handlers.append(DTTLogHandler())
-        self._handlers.append(console_handler)
+        context.set_span(trace_id, span_id)
+        logger.debug(f"Started new span: {span_id} (trace: {trace_id})")
 
-        self.root_logger = logging.getLogger()
-        self.root_logger.setLevel(logging.INFO)
-        # Add our custom handler to the root logger to capture all logs
-        # but check if it's already added to prevent duplication.
-        if not any(isinstance(h, DTTLogHandler) for h in self.root_logger.handlers):
-            self.root_logger.addHandler(DTTLogHandler())
+        return span
 
-    def start_span(self, operation_name: str) -> Generator[Span, None, None]:
-        """
-        A context manager for starting a new span.
-
-        It sets the new span as the active one in the current context for
-        the duration of the `with` block, and then restores the previous context.
-        """
-        parent_span = current_span()
-        new_span = Span(operation_name, parent=parent_span)
-
-        token = set_span(new_span)
-        try:
-            _internal_logger.info(f"Starting span: {new_span.operation_name} (trace_id: {new_span.trace_id}, span_id: {new_span.span_id})")
-            yield new_span
-        finally:
-            _internal_logger.info(f"Finishing span: {new_span.operation_name}")
-            set_span(token) # Restore the previous span
+    def finish_span(self, span: Span, end_time: Optional[float] = None) -> None:
+        if end_time is None:
+            end_time = time.time()
+        span.finish(end_time)
+        logger.debug(f"Finished span: {span.span_id}")
+        if self.exporter:
+            self.exporter.export(span)
+        # If no exporter, use the default transport
+        self._transport.send(span.to_dict())
 
     @contextlib.contextmanager
-    def trace(self, operation_name: str):
-        """Alias for `start_span` for more ergonomic use."""
-        with self.start_span(operation_name) as span:
-            yield span
+    def start_as_current_span(self, operation_name: str, tags: Optional[Dict[str, Any]] = None):
+        span = self.start_span(operation_name=operation_name, tags=tags)
+        try:
+            with context.use_span(span):
+                yield span
+        except Exception as e:
+            span.set_tag("error", True)
+            span.set_tag("error.message", str(e))
+            span.log({"event": "error", "error.object": e, "message": str(e)})
+            raise
+        finally:
+            self.finish_span(span)
 
+# A global tracer instance for convenience
+_tracer_instance: Optional[Tracer] = None
 
-# A global, default tracer instance.
-default_tracer = Tracer()
-trace = default_tracer.trace
+def get_tracer() -> Tracer:
+    global _tracer_instance
+    if _tracer_instance is None:
+        raise ValueError("Tracer is not initialized. Call dttracer.init() first.")
+    return _tracer_instance
+
+def init_tracer(service_name: str, exporter: Optional[Exporter] = None) -> Tracer:
+    global _tracer_instance
+    _tracer_instance = Tracer(service_name=service_name, exporter=exporter)
+    return _tracer_instance
+
+def trace(operation_name: str, tags: Optional[Dict[str, Any]] = None):
+    tracer = get_tracer()
+    return tracer.start_as_current_span(operation_name, tags)

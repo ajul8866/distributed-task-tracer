@@ -1,83 +1,53 @@
-"""Core span abstraction for dttracer."""
 import time
-import uuid
-from typing import Dict, Optional
-
-from .context import context, SpanContext
-
+from typing import Optional, Dict, Any, List
 
 class Span:
-    """Represents a single operation within a trace."""
-
-    def __init__(
-        self,
-        operation_name: str,
-        parent: Optional["Span"] = None,
-        context: Optional[SpanContext] = None,
-    ) -> None:
+    def __init__(self, trace_id: str, span_id: str, operation_name: str,
+                 start_time: float, parent_id: Optional[str] = None,
+                 tags: Optional[Dict[str, Any]] = None,
+                 service_name: str = "unknown_service"):
+        self.trace_id = trace_id
+        self.span_id = span_id
+        self.parent_id = parent_id
         self.operation_name = operation_name
-        self.span_id: str = str(uuid.uuid4())
-        self.trace_id: str
-        self.parent_span_id: Optional[str] = None
-
-        if context:
-            self.context = context
-            self.trace_id = context.trace_id
-        elif parent:
-            self.context = parent.context
-            self.trace_id = parent.trace_id
-            self.parent_span_id = parent.span_id
-        else:
-            self.trace_id = str(uuid.uuid4())
-            self.context = SpanContext(trace_id=self.trace_id, span_id=self.span_id)
-
-        self.start_time: Optional[float] = None
+        self.start_time = start_time
         self.end_time: Optional[float] = None
-        self.tags: Dict[str, any] = {}
-        self.logs: list[Dict[str, any]] = []
+        self.duration: Optional[float] = None
+        self.tags = tags or {}
+        self.service_name = service_name
+        self.logs: List[Dict[str, Any]] = []
 
-    def start(self) -> None:
-        """Record the start time of the span."""
-        self.start_time = time.time()
-
-    def finish(self) -> None:
-        """Record the end time of the span."""
-        if self.start_time is None:
-            raise RuntimeError("Span has not been started.")
-        self.end_time = time.time()
-
-    def set_tag(self, key: str, value: any) -> None:
-        """Set a tag on the span."""
+    def set_tag(self, key: str, value: Any) -> None:
         self.tags[key] = value
 
-    def log_event(self, event: Dict[str, any]) -> None:
-        """Log an event associated with this span."""
-        if 'timestamp' not in event:
-            event['timestamp'] = time.time()
-        self.logs.append(event)
+    def log(self, payload: Dict[str, Any]) -> None:
+        # Using event_time from OpenTelemetry convention
+        event_payload = {
+            "timestamp": time.time(),
+            "attributes": payload,
+        }
+        self.logs.append(event_payload)
 
-    def to_dict(self) -> Dict[str, any]:
-        """Convert the span to a dictionary for serialization."""
+    def finish(self, end_time: Optional[float] = None) -> None:
+        if self.end_time is not None:
+            # Span already finished
+            return
+        if end_time is None:
+            self.end_time = time.time()
+        else:
+            self.end_time = end_time
+        self.duration = self.end_time - self.start_time
+
+    def to_dict(self) -> Dict[str, Any]:
         return {
             "trace_id": self.trace_id,
             "span_id": self.span_id,
-            "parent_span_id": self.parent_span_id,
+            "parent_span_id": self.parent_id,
             "operation_name": self.operation_name,
             "start_time": self.start_time,
             "end_time": self.end_time,
+            "duration": self.duration,
             "tags": self.tags,
+            "service_name": self.service_name,
             "logs": self.logs,
         }
-
-    def __enter__(self):
-        self.start()
-        context.set_current_span(self)
-        return self
-
-    def __exit__(self, exc_type, exc_val, exc_tb):
-        if exc_type is not None:
-            self.set_tag("error", True)
-            self.log_event({"event": "error", "error.object": exc_val, "message": str(exc_val)})
-        self.finish()
-        context.clear_current_span()
-
