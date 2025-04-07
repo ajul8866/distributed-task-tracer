@@ -1,80 +1,73 @@
-import time
-import statistics
-from typing import Dict, Any, List
+"""Performance profiling exporter.
 
-from dttracer.tracer import Span
-from dttracer.exporters.base import Exporter
-from dttracer.logger import get_logger
+Exports trace data to performance profiling tools or formats,
+allowing for deeper analysis of task execution characteristics.
+"""
 
-logger = get_logger(__name__)
+import logging
+from typing import Any, Dict, List, Optional
 
-class PerformanceExporter(Exporter):
-    """An exporter that processes spans to generate performance metrics."""
+from ..exporters.base import Exporter, Span
 
-    def __init__(self):
+log = logging.getLogger(__name__)
+
+# Define custom logger for performance exporter
+perf_logger = logging.getLogger("dttracer.exporter.performance")
+
+
+class PerformanceProfiler(Exporter):
+    """Exports spans in a format suitable for performance profiling.
+
+    This exporter can be configured to target different profiling tools or
+    output raw data for custom analysis. By default, it formats spans
+    to a human-readable representation and logs them, but it can be
+    extended to integrate with specific profilers.
+    """
+
+    def __init__(self, config: Optional[Dict[str, Any]] = None):
+        """Initializes the PerformanceProfiler.
+
+        Args:
+            config: A dictionary of configuration options for the exporter.
+        """
+        super().__init__(config=config or {})
         self.spans: List[Span] = []
-        logger.info("Performance exporter initialized.")
+        self.operation_counts: Dict[str, int] = {}
+        perf_logger.info("Performance profiler initialized.")
 
-    def export(self, span: Span) -> None:
-        # In a real system, this might push to a metrics system like Prometheus.
-        # For now, we'll store it in memory for on-demand analysis.
-        self.spans.append(span)
-        if span.tags.get("error"):
-            logger.warning(f"Captured error in span '{span.operation_name}' (trace_id: {span.trace_id})")
+    def export(self, spans: List[Span]) -> None:
+        """Processes and records spans for performance analysis.
 
-    def get_metrics_summary(self, trace_id: Optional[str] = None) -> Dict[str, Any]:
-        """Generates a summary of performance metrics from collected spans."""
-        source_spans = self.spans
-        if trace_id:
-            source_spans = [s for s in self.spans if s.trace_id == trace_id]
-            if not source_spans:
-                return {"error": f"No spans found for trace_id: {trace_id}"}
+        For this example, it aggregates statistics and logs a summary.
+        In a real-world scenario, this method might:
+        - Generate a pstat file for `cProfile`.
+        - Write data in a format for a flamegraph tool (e.g., `flamegraph.pl`).
+        - Send data to an external APM service's performance profiling endpoint.
 
-        if not source_spans:
-            return {"message": "No spans collected to analyze."}
+        Args:
+            spans: A list of Span objects to be exported.
+        """
+        perf_logger.debug("Exporting %d spans for performance profiling.", len(spans))
+        self.spans.extend(spans)
+        for span in spans:
+            self.operation_counts[span.operation_name] = self.operation_counts.get(span.operation_name, 0) + 1
 
-        # Group spans by operation_name
-        operation_groups: Dict[str, List[Span]] = {}
-        for sp in source_spans:
-            operation_groups.setdefault(sp.operation_name, []).append(sp)
+        # Log a summary of performance data
+        perf_logger.info("Performance profiling summary:")
+        for op_name, count in sorted(self.operation_counts.items()):
+            perf_logger.info("  - Operation '%s': %d executions", op_name, count)
 
-        # Calculate metrics
-        report = {"total_spans": len(source_spans)}
-        operation_metrics = {}
-        for op_name, spans_in_op in operation_groups.items():
-            durations = [s.duration for s in spans_in_op if s.duration is not None]
-            error_count = sum(1 for s in spans_in_op if s.tags.get("error"))
+    def flush(self) -> None:
+        """Flushes any buffered data to the profiling backend.
 
-            if not durations:
-                continue
-
-            metric = {
-                "count": len(spans_in_op),
-                "error_count": error_count,
-                "total_duration_s": sum(durations),
-                "avg_duration_s": statistics.mean(durations),
-                "min_duration_s": min(durations),
-                "max_duration_s": max(durations),
-                "median_duration_s": statistics.median(durations),
-            }
-            # Stdev is not meaningful with a single data point
-            if len(durations) > 1:
-                metric["stdev_duration_s"] = statistics.stdev(durations)
-            else:
-                metric["stdev_duration_s"] = 0.0
-            operation_metrics[op_name] = metric
-
-        report["operations"] = operation_metrics
-
-        # Overall statistics
-        all_durations = [d for m in operation_metrics.values() for d in [m.get("avg_duration_s")]]
-        if all_durations:
-            report["overall_avg_duration_s"] = statistics.mean(all_durations)
-            report["total_error_count"] = sum(m.get("error_count", 0) for m in operation_metrics.values())
-
-        return report
-
-    def get_latest_span(self) -> Span:
-        if not self.spans:
-            raise ValueError("No spans have been exported yet.")
-        return self.spans[-1]
+        This method ensures that all collected spans are processed and
+        written out. For this simple implementation, the data is logged
+        during `export`, so `flush` is a no-op. It would be critical
+        for exporters that batch data before sending.
+        """
+        perf_logger.debug("Flushing performance profiler.")
+        # In a real implementation, this would send aggregated data to a tool.
+        # For now, we just clear our internal state.
+        self.spans.clear()
+        self.operation_counts.clear()
+        perf_logger.info("Performance profiler flushed.")
