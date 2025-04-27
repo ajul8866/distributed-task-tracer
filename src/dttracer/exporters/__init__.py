@@ -1,19 +1,27 @@
-"""
-Exporters for dttracer spans.
+"""Exporters for sending trace data to various backends."""
 
-This package contains various exporters to send trace data to different backends.
-"""
-
-from .base import BaseExporter
+from .base import Exporter
 from .console import ConsoleExporter
-from .api import ApiExporter
 from .performance import PerformanceExporter
-from .otlp import OTLPExporter
+
+try:
+    from .api import APIExporter
+except ImportError:
+    APIExporter = None  # type: ignore
+
+try:
+    from .otlp import OTLPExporter
+except ImportError:
+    # The OTLP exporter's own __init__ will raise a more helpful error if the
+    # optional dependencies are installed but the underlying opentelemetry
+    # library is missing. This check handles the case where the [otlp] extra
+    # is not installed at all.
+    OTLPExporter = None  # type: ignore
 
 __all__ = [
-    'BaseExporter',
-    'ConsoleExporter',
-    'ApiExporter',
-    'PerformanceExporter',
-    'OTLPExporter',
+    "Exporter",
+    "ConsoleExporter",
+    "APIExporter",
+    "PerformanceExporter",
+    "OTLPExporter",
 ]

@@ -1,162 +1,175 @@
-"""
-OTLP Exporter
-
-Distributed tracing exporter for OpenTelemetry Protocol (OTLP).
-"""
-
+"""OTLP Exporter for sending trace data to an OpenTelemetry Collector."""
 import os
-import logging
-from typing import Dict, Any, Optional
+from typing import List, Optional
 
-# Import OTLP components with error handling for graceful degradation
+# opentelemetry-exporter-otlp is an optional dependency.
+# We check for its presence and raise an ImportError if it's used without being installed.
 try:
     from opentelemetry import trace
-    from opentelemetry.exporter.otlp.proto.grpc.trace_exporter import OTLPSpanExporter
+    from opentelemetry.exporter.otlp.proto.grpc.trace_exporter import (
+        OTLPSpanExporter,
+    )
+    from opentelemetry.sdk.resources import Resource
     from opentelemetry.sdk.trace import TracerProvider
     from opentelemetry.sdk.trace.export import BatchSpanProcessor
-    from opentelemetry.sdk.resources import Resource
-    from opentelemetry.sdk.resources import SERVICE_NAME, SERVICE_VERSION, SERVICE_INSTANCE_ID
+    from opentelemetry.sdk.trace.sampling import ALWAYS_ON
+except ImportError as e:  # pragma: no cover
+    trace = None
+    OTLPSpanExporter = None  # type: ignore
+    Resource = None  # type: ignore
+    TracerProvider = None  # type: ignore
+    BatchSpanProcessor = None  # type: ignore
+    ALWAYS_ON = None  # type: ignore
 
-    OTLP_AVAILABLE = True
-except ImportError:
-    OTLP_AVAILABLE = False
-    logging.warning(
-        "OpenTelemetry components not found. OTLP export will be disabled. "
-        "Install with: pip install opentelemetry-api opentelemetry-sdk opentelemetry-exporter-otlp"
-    )
+    # Define a custom ImportError with a helpful message.
+    class OTLPDependencyMissingError(ImportError):
+        pass
 
-from .base import BaseExporter
+    raise OTLPDependencyMissingError(
+        "The OTLP exporter requires the 'opentelemetry-exporter-otlp' package. "
+        "Please install it with `pip install distributed-task-tracer[otlp]`."
+    ) from e
+
+from ..span import Span
+from .base import Exporter
 
 
-class OTLPExporter(BaseExporter):
-    """Exports trace data to an OTLP-compatible backend."""
+class OTLPExporter(Exporter):
+    """Exports trace data to an OTLP-compatible endpoint.
 
-    def __init__(self,
-                 endpoint: Optional[str] = None,
-                 headers: Optional[Dict[str, str]] = None,
-                 service_name: Optional[str] = None,
-                 service_version: Optional[str] = None):
-        """Initialize the OTLP exporter.
+    This exporter uses the OpenTelemetry SDK to configure a tracer
+    and send spans in OTLP format.
+    """
+
+    def __init__(
+        self,
+        endpoint: Optional[str] = None,
+        service_name: Optional[str] = None,
+        insecure: Optional[bool] = None,
+        headers: Optional[dict] = None,
+    ):
+        """Initializes the OTLP Exporter.
 
         Args:
-            endpoint: The OTLP collector endpoint (e.g., 'http://localhost:4317').
-                      Defaults to the OTEL_EXPORTER_OTLP_ENDPOINT environment variable.
-            headers: A dictionary of headers to include in requests to the collector.
-                     Defaults to the OTEL_EXPORTER_OTLP_HEADERS environment variable.
+            endpoint: The OTLP endpoint (e.g., 'http://localhost:4317').
+                      Defaults to the `OTLP_EXPORTER_ENDPOINT` environment variable.
             service_name: The name of the service generating traces.
-                          Defaults to the OTEL_SERVICE_NAME environment variable.
-            service_version: The version of the service.
-                            Defaults to the OTEL_SERVICE_VERSION environment variable.
+                          Defaults to the `OTLP_SERVICE_NAME` environment variable.
+            insecure: Whether to use an insecure connection. Defaults to
+                      the `OTLP_EXPORTER_INSECURE` environment variable.
+            headers: A dictionary of headers to send with the request.
+                     Defaults to the `OTLP_EXPORTER_HEADERS` environment variable
+                     as a comma-separated list of key=value pairs.
         """
-        self.logger = logging.getLogger(__name__)
-        if not OTLP_AVAILABLE:
-            self.logger.error("OpenTelemetry components are not installed. OTLPExporter is disabled.")
-            self._tracer = None
-            return
-
-        self.endpoint = endpoint or os.getenv('OTEL_EXPORTER_OTLP_ENDPOINT')
-        self.headers = headers or self._parse_headers_from_env()
-        self.service_name = service_name or os.getenv('OTEL_SERVICE_NAME', 'dttracer')
-        self.service_version = service_version or os.getenv('OTEL_SERVICE_VERSION', '1.0.0')
-
-        self._setup_provider()
-
-    def _parse_headers_from_env(self) -> Dict[str, str]:
-        """Parses headers from the OTEL_EXPORTER_OTLP_HEADERS environment variable.
-        The variable is expected to be a comma-separated list of key=value pairs.
-        """
-        headers_env = os.getenv('OTEL_EXPORTER_OTLP_HEADERS')
-        if not headers_env:
-            return {}
-
-        headers = {}
-        try:
-            for pair in headers_env.split(','):
-                key, value = pair.split('=', 1)
-                headers[key.strip()] = value.strip()
-        except ValueError:
-            self.logger.warning(f"Could not parse OTEL_EXPORTER_OTLP_HEADERS: '{headers_env}'")
-            return {}
-        return headers
-
-    def _setup_provider(self):
-        """Configures the OpenTelemetry TracerProvider and exporter."""
-        if not self.endpoint:
-            self.logger.error("OTLP endpoint not configured. Set OTEL_EXPORTER_OTLP_ENDPOINT or pass 'endpoint' argument.")
-            self._tracer = None
-            return
-
-        resource = Resource.create(
-            attributes={
-                SERVICE_NAME: self.service_name,
-                SERVICE_VERSION: self.service_version,
-                SERVICE_INSTANCE_ID: f"{self.service_name}-{os.getpid()}"
-            }
-        )
-
-        trace.set_tracer_provider(TracerProvider(resource=resource))
-        tracer_provider = trace.get_tracer_provider()
-
-        otlp_exporter = OTLPSpanExporter(endpoint=self.endpoint, headers=self.headers)
-        span_processor = BatchSpanProcessor(otlp_exporter)
-        tracer_provider.add_span_processor(span_processor)
-
-        self._tracer = trace.get_tracer(__name__)
-        self.logger.info(f"OTLPExporter initialized. Endpoint: {self.endpoint}, Service: {self.service_name}")
-
-    def export(self, span: Dict[str, Any]):
-        """Exports a single span.
-
-        Args:
-            span: A dictionary representing the span to be exported.
-        """
-        if not self._tracer:
-            self.logger.warning("OTLPExporter not initialized, skipping export.")
-            return
-
-        with self._tracer.start_as_current_span(span.get('name', 'unknown_span')) as otel_span:
-            otel_span.set_status(
-                trace.Status(
-                    trace.StatusCode.OK if span.get('status') == 'ok' else trace.StatusCode.ERROR
-                )
+        if not all(
+            [
+                trace,
+                OTLPSpanExporter,
+                Resource,
+                TracerProvider,
+                BatchSpanProcessor,
+                ALWAYS_ON,
+            ]
+        ):  # pragma: no cover
+            raise ImportError(
+                "OpenTelemetry libraries not found. "
+                "Install with `pip install distributed-task-tracer[otlp]`."
             )
 
-            # Map standard attributes
-            attributes_to_set = {
-                'span.id': span.get('span_id'),
-                'trace.id': span.get('trace_id'),
-                'parent.id': span.get('parent_span_id'),
-                'start_time': span.get('start_time_ns'),
-                'end_time': span.get('end_time_ns'),
-                'duration_ms': span.get('duration_ms'),
-                'process.id': str(span.get('process_id')),
-                'hostname': span.get('hostname'),
-            }
+        self.endpoint = endpoint or os.getenv("OTLP_EXPORTER_ENDPOINT")
+        self.service_name = service_name or os.getenv("OTLP_SERVICE_NAME", "dttracer")
+        self.headers = headers or self._parse_headers(os.getenv("OTLP_EXPORTER_HEADERS"))
+        
+        # The 'insecure' flag should be a boolean.
+        if insecure is None:
+            insecure_str = os.getenv("OTLP_EXPORTER_INSECURE", "false").lower()
+            self.insecure = insecure_str in ("true", "1", "t")
+        else:
+            self.insecure = insecure
 
-            # Add tags and logs as attributes
-            for key, value in span.get('tags', {}).items():
-                attributes_to_set[f"tag.{key}"] = str(value)
+        if not self.endpoint:
+            raise ValueError(
+                "OTLP endpoint not configured. Set the `OTLP_EXPORTER_ENDPOINT` "
+                "environment variable or pass it to the constructor."
+            )
 
-            for log_entry in span.get('logs', []):
-                # Assuming log entries are dicts with a 'message' key
-                if 'message' in log_entry:
-                    attributes_to_set[f"log.message"] = log_entry['message']
-                # Add other log fields as attributes
-                for key, value in log_entry.items():
-                    if key != 'message':
-                        attributes_to_set[f"log.{key}"] = str(value)
+        self._setup_otlp()
 
-            otel_span.set_attributes(attributes_to_set)
+    def _parse_headers(self, headers_str: Optional[str]) -> Optional[dict]:
+        """Parses headers from a comma-separated string."""
+        if not headers_str:
+            return None
+        headers = {}
+        for part in headers_str.split(","):
+            key, value = part.split("=", 1)
+            headers[key.strip()] = value.strip()
+        return headers
 
-    def close(self):
-        """Flushes and shuts down the exporter."""
-        if not self._tracer:
+    def _setup_otlp(self):
+        """Configures the OpenTelemetry tracer provider and exporter."""
+        # Set up a resource to identify the service.
+        resource = Resource(attributes={"service.name": self.service_name})
+
+        # Configure the OTLP exporter.
+        # The exporter can be configured for HTTP/JSON or gRPC.
+        # We'll use the gRPC exporter by default.
+        otlp_exporter = OTLPSpanExporter(
+            endpoint=self.endpoint,
+            insecure=self.insecure,
+            headers=self.headers,
+        )
+
+        # Set up a trace provider with a batch span processor.
+        trace.set_tracer_provider(
+            TracerProvider(
+                sampler=ALWAYS_ON,
+                resource=resource,
+            )
+        )
+        trace.get_tracer_provider().add_span_processor(
+            BatchSpanProcessor(otlp_exporter)
+        )
+
+        # Get a tracer for the application.
+        self.tracer = trace.get_tracer(__name__)
+
+    def export(self, spans: List[Span]) -> None:
+        """Processes a list of local Span objects and sends them via OTLP.
+
+        Args:
+            spans: A list of dttracer Span objects to export.
+        """
+        if not self.tracer:
+            # This case should not be reachable due to checks in __init__
+            print("OTLP Tracer not initialized. Cannot export spans.")
             return
 
-        try:
-            tracer_provider = trace.get_tracer_provider()
-            # flush() is part of the processor, so we shutdown the provider to ensure it's called.
-            tracer_provider.shutdown()
-            self.logger.info("OTLPExporter shut down successfully.")
-        except Exception as e:
-            self.logger.error(f"Error shutting down OTLPExporter: {e}")
+        with self.tracer.start_as_current_span("dttrace-batch") as parent_span:
+            for local_span in spans:
+                # Convert local Span attributes to a dictionary for OpenTelemetry.
+                attributes = {
+                    "dttracer.task_name": local_span.task_name,
+                    "dttracer.status": local_span.status.value,
+                    **local_span.tags,
+                }
+                if local_span.payload:
+                    attributes["dttracer.payload"] = str(local_span.payload)
+
+                # Create an OpenTelemetry span for each local span.
+                # Start the span and set its attributes.
+                with self.tracer.start_as_current_span(
+                    local_span.operation_name, attributes=attributes
+                ) as otlp_span:
+                    # Add logs as events.
+                    for log_entry in local_span.logs:
+                        otlp_span.add_event(
+                            name="log",
+                            attributes={
+                                "level": log_entry.level,
+                                "message": log_entry.message,
+                            },
+                        )
+                    # The end of the `with` block automatically closes the span.
+            # The spans are sent by the BatchSpanProcessor when it is flushed,
+            # which typically happens at the end of the application or when
+            # configured. For this exporter, we rely on the SDK's lifecycle management.
