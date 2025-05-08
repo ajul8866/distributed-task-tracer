@@ -1,107 +1,84 @@
-"""Core Span implementation for dttracer.
-
-A Span represents a single operation within a trace. It has a start time,
-an end time, a name, and other metadata.
-"""
-
 import time
-import uuid
-from typing import Any, Dict, Optional
+from typing import Optional, Dict, Any
+from enum import Enum
+from .context import Context
 
-from .logger import get_logger
 
-logger = get_logger()
+class SpanKind(Enum):
+    INTERNAL = 0
+    SERVER = 1
+    CLIENT = 2
+    PRODUCER = 3
+    CONSUMER = 4
 
 
 class Span:
-    """Represents a single operation in a trace."""
-
-    def __init__(self, name: str, trace_id: Optional[str] = None, parent_id: Optional[str] = None):
-        """Initializes a new Span.
-
-        Args:
-            name: The name of the operation (e.g., 'script.run', 'db.query').
-            trace_id: The ID of the trace this span belongs to. If None, a new
-                      one is generated.
-            parent_id: The ID of the parent span. If None, this is a root span.
-        """
+    def __init__(
+        self,
+        trace_id: str,
+        span_id: str,
+        name: str,
+        kind: SpanKind,
+        start_time: float,
+        parent_context: Optional[Context] = None,
+    ):
+        self.trace_id = trace_id
+        self.span_id = span_id
+        self.parent_span_id = parent_context.span_id if parent_context else None
         self.name = name
-        self.trace_id = trace_id or str(uuid.uuid4())
-        self.span_id = str(uuid.uuid4())
-        self.parent_id = parent_id
-        self.start_time: Optional[float] = None
+        self.kind = kind
+        self.start_time = start_time
         self.end_time: Optional[float] = None
-        self._metadata: Dict[str, Any] = {}
-        self.status = "ok"
-        self.error_message: Optional[str] = None
+        self.attributes: Dict[str, Any] = {}
+        self.events: List[Dict[str, Any]] = []
+        self.status: Optional[Dict[str, Any]] = None
+        self._is_recording: bool = True
 
-    def start(self) -> None:
-        """Marks the start of the span."""
-        if self.start_time is not None:
-            logger.warning("Attempting to start an already started span '%s'", self.name)
+    def set_attributes(self, attributes: Dict[str, Any]) -> None:
+        if not self.is_recording():
             return
+        self.attributes.update(attributes)
 
-        self.start_time = time.monotonic()
-        logger.debug("Span '%s' started (ID: %s)", self.name, self.span_id)
+    def add_event(self, name: str, attributes: Optional[Dict[str, Any]] = None) -> None:
+        if not self.is_recording():
+            return
+        event = {"name": name, "timestamp": time.time(), "attributes": attributes or {}}
+        self.events.append(event)
+
+    def set_status(self, code: int, message: Optional[str] = None) -> None:
+        if not self.is_recording():
+            return
+        self.status = {"code": code, "message": message}
 
     def end(self) -> None:
-        """Marks the end of the span."""
-        if self.end_time is not None:
-            logger.warning("Attempting to end an already ended span '%s'", self.name)
+        if not self.is_recording():
             return
-        if self.start_time is None:
-            logger.warning("Attempting to end a span '%s' that has not started", self.name)
-            return
+        if self.end_time is None:
+            self.end_time = time.time()
 
-        self.end_time = time.monotonic()
-        logger.debug("Span '%s' ended (ID: %s)", self.name, self.span_id)
-
-    def set_status(self, status: str, error_message: Optional[str] = None) -> None:
-        """Sets the status of the span.
-
-        Args:
-            status: The status of the operation (e.g., 'ok', 'error').
-            error_message: A message describing the error, if any.
-        """
-        self.status = status
-        self.error_message = error_message
-
-    def set_metadata(self, key: str, value: Any) -> None:
-        """Sets a metadata key-value pair for the span.
-
-        Args:
-            key: The metadata key.
-            value: The metadata value.
-        """
-        # Do not overwrite existing metadata unless explicitly allowed
-        if key in self._metadata:
-            logger.debug(
-                "Metadata key '%s' already exists for span '%s'. Skipping.",
-                key,
-                self.name,
-            )
-        else:
-            self._metadata[key] = value
-
-    def get_metadata(self) -> Dict[str, Any]:
-        """Returns a copy of the span's metadata."""
-        return self._metadata.copy()
+    def get_context(self) -> Context:
+        return Context(trace_id=self.trace_id, span_id=self.span_id, is_sampled=self.is_recording())
 
     def to_dict(self) -> Dict[str, Any]:
-        """Serializes the span to a dictionary."""
-        duration = None
-        if self.start_time is not None and self.end_time is not None:
-            duration = self.end_time - self.start_time
+        # Non-sampled spans are not serialized for transport
+        if not self.is_recording():
+            raise ValueError("Cannot serialize a non-recording span.")
 
         return {
-            "name": self.name,
             "trace_id": self.trace_id,
             "span_id": self.span_id,
-            "parent_id": self.parent_id,
+            "parent_span_id": self.parent_span_id,
+            "name": self.name,
+            "kind": self.kind.name,
             "start_time": self.start_time,
             "end_time": self.end_time,
-            "duration_sec": duration,
+            "attributes": self.attributes,
+            "events": self.events,
             "status": self.status,
-            "error_message": self.error_message,
-            "metadata": self.get_metadata(),
         }
+    
+    def set_recording(self, is_recording: bool) -> None:
+        self._is_recording = is_recording
+
+    def is_recording(self) -> bool:
+        return self._is_recording
