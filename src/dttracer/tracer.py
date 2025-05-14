@@ -1,87 +1,227 @@
+"""Core tracing functionality for the dttracer library."""
+
+import contextlib
 import uuid
 import time
-import random
-from typing import Optional, List
+import threading
+import os
+from typing import Dict, Any, Optional, List
 
 from .span import Span, SpanKind
-from .context import Context, ContextManager
-from .settings import Settings
+from .context import (
+    get_current_span,
+    set_current_span,
+    generate_span_id,
+    generate_trace_id,
+    ContextCarrier,
+)
 from .transport import Transport
+from .logger import logger
 
 
 class Tracer:
-    def __init__(self, transport: Transport, settings: Settings):
-        self.transport = transport
-        self.settings = settings
-        self.context_manager = ContextManager()
-        self._sampler = self._get_sampler(settings.sampler_type, settings.sampler_param)
+    """The central tracer for creating and managing spans."""
 
-    def _get_sampler(self, sampler_type: str, sampler_param: float):
-        if sampler_type == "always_on":
-            return lambda trace_id: True
-        if sampler_type == "always_off":
-            return lambda trace_id: False
-        if sampler_type == "probability":
-            # Ensure the param is a valid probability between 0 and 1
-            prob = max(0.0, min(1.0, sampler_param))
-            # Use a stable hash function for deterministic sampling based on trace_id
-            def should_sample(trace_id):
-                # Convert a portion of the trace_id hex string to an int
-                trace_id_int = int(trace_id[:8], 16)
-                # Generate a float in the range [0.0, 1.0) from the hash
-                random_val = (trace_id_int / (16**8 - 1)) * prob
-                return random_val < prob
-            return should_sample
-        # Default to always on if an unknown type is provided
-        return lambda trace_id: True
+    _instance = None
+    _lock = threading.Lock()
+
+    def __new__(cls, *args, **kwargs):
+        """Implement a singleton pattern for the Tracer."""
+        if cls._instance is None:
+            with cls._lock:
+                if cls._instance is None:
+                    cls._instance = super().__new__(cls)
+        return cls._instance
+
+    def __init__(
+        self,
+        service_name: str = "dttracer-python",
+        transport: Optional[Transport] = None,
+    ):
+        if hasattr(self, "_initialized"):
+            return
+
+        self._service_name = service_name
+        self._transport = transport
+        self._spans: Dict[str, Span] = {}
+        self._root_span_id: Optional[str] = None
+        self._trace_id: Optional[str] = None
+        self._lock = threading.Lock()
+        self._initialized = True
+        self._instrumented_thread_pools = set()
+
+        # Initialize a root span for the process itself
+        self._trace_id = generate_trace_id()
+        self.start_root_span()
+
+    def start_root_span(self, name: Optional[str] = None):
+        """Starts the main root span for the current process."""
+        self._root_span_id = generate_span_id()
+        op_name = name or self._service_name
+        span = Span(
+            trace_id=self._trace_id,
+            span_id=self._root_span_id,
+            parent_span_id=None,
+            operation_name=op_name,
+            start_time=time.time_ns(),
+            kind=SpanKind.INTERNAL,
+            tags={
+                "service.name": self._service_name,
+                "process.pid": os.getpid(),
+            },
+        )
+        with self._lock:
+            self._spans[self._root_span_id] = span
+        set_current_span(span)
+        logger.info(f"Started root span '{op_name}' with trace_id {self._trace_id}")
 
     def start_span(
         self,
-        name: str,
+        operation_name: str,
+        parent_span: Optional[Span] = None,
         kind: SpanKind = SpanKind.INTERNAL,
-        parent_context: Optional[Context] = None,
-        attributes: Optional[dict] = None,
-    ) -> Optional[Span]:
-        ctx = parent_context or self.context_manager.get_current()
-        trace_id = ctx.trace_id if ctx else str(uuid.uuid4())
-        span_id = str(uuid.uuid4())
+        tags: Optional[Dict[str, Any]] = None,
+    ) -> Span:
+        """Starts a new span."""
+        if parent_span is None:
+            parent_span = get_current_span()
 
-        # Sample the trace before creating the span
-        if not self._sampler(trace_id):
-            # If not sampled, create a non-recording span to manage the context
-            # but don't record any events or send it to the backend.
-            span = Span(trace_id, span_id, name, kind, start_time=time.time(), parent_context=ctx)
-            span.set_recording(False)
-            if attributes:
-                span.set_attributes(attributes)
-            self.context_manager.set_current(span.get_context())
-            return span
+        trace_id = parent_span.trace_id if parent_span else self._trace_id
+        parent_span_id = parent_span.span_id if parent_span else self._root_span_id
 
-        span = Span(trace_id, span_id, name, kind, start_time=time.time(), parent_context=ctx)
+        new_span = Span(
+            trace_id=trace_id,
+            span_id=generate_span_id(),
+            parent_span_id=parent_span_id,
+            operation_name=operation_name,
+            start_time=time.time_ns(),
+            kind=kind,
+            tags=tags or {},
+        )
 
-        if attributes:
-            span.set_attributes(attributes)
+        with self._lock:
+            self._spans[new_span.span_id] = new_span
+        set_current_span(new_span)
+        logger.debug(f"Started span '{operation_name}' with span_id {new_span.span_id}")
 
-        self.context_manager.set_current(span.get_context())
-        return span
+        return new_span
 
-    def end_span(self, span: Span) -> None:
-        if not span.is_recording():
-            # If the span is non-recording, we just need to clear the context.
-            # The context manager will handle setting the parent context if it exists.
-            self.context_manager.clear(span.get_context())
+    def finish_span(self, span: Optional[Span] = None, error: Optional[Exception] = None):
+        """Finishes a given span."""
+        span_to_finish = span or get_current_span()
+        if not span_to_finish:
+            logger.warning("Attempted to finish a span when none was active.")
             return
 
-        span.end()
-        self.context_manager.clear(span.get_context())
-        self.transport.send_span(span)
+        span_to_finish.finish(error=error)
 
-    def get_current_span(self) -> Optional[Span]:
-        # This is a simplified implementation. A real tracer would need to
-        # keep a registry of active spans to return the actual Span object,
-        # not just its context.
-        # For now, this method is not used by the core logic.
-        pass
+        with self._lock:
+            if self._transport:
+                self._transport.send_span(span_to_finish)
+            # Optional: Remove from in-memory store to save memory
+            # self._spans.pop(span_to_finish.span_id, None)
 
-    def flush(self) -> None:
-        self.transport.flush()
+        # Restore the parent span as the current context
+        if span_to_finish.parent_span_id and span_to_finish.parent_span_id != self._root_span_id:
+            parent_span = self.get_span(span_to_finish.parent_span_id)
+            set_current_span(parent_span)
+        else:
+            # If we finish the last child of the root span, re-set the root as current
+            set_current_span(self.get_span(self._root_span_id))
+
+        logger.debug(f"Finished span '{span_to_finish.operation_name}'")
+
+    def get_span(self, span_id: str) -> Optional[Span]:
+        """Retrieves a span by its ID."""
+        with self._lock:
+            return self._spans.get(span_id)
+
+    def inject_context(self, carrier: ContextCarrier):
+        """Injects the current tracing context into a carrier."""
+        current_span = get_current_span()
+        if not current_span:
+            return
+        carrier.set(
+            "trace_id",
+            current_span.trace_id,
+        )
+        carrier.set("parent_span_id", current_span.span_id)
+
+    def extract_context(self, carrier: ContextCarrier) -> Optional[Span]:
+        """Extracts tracing context from a carrier and creates a context span."""
+        trace_id = carrier.get("trace_id")
+        parent_span_id = carrier.get("parent_span_id")
+        if not trace_id or not parent_span_id:
+            return None
+
+        # This represents a 'dummy' span that just holds the context.
+        # It won't be sent to the backend.
+        return Span(
+            trace_id=trace_id,
+            span_id=parent_span_id,
+            parent_span_id=None,
+            operation_name="(context-holder)",
+        )
+
+    def shutdown(self):
+        """Flushes all remaining spans and shuts down the tracer."""
+        logger.info("Shutting down tracer...")
+        # Finish the root span
+        root_span = self.get_span(self._root_span_id)
+        if root_span:
+            self.finish_span(root_span)
+
+        if self._transport:
+            # Ensure all spans are sent before shutting down
+            self._transport.flush()
+            self._transport.shutdown()
+
+    def instrument_thread_pool(self, executor: 'ThreadPoolExecutor'):
+        """
+        Instruments a ThreadPoolExecutor to propagate context to submitted tasks.
+
+        This monkey-patches the `submit` method of the executor.
+        """
+        # Check if already instrumented to avoid double-patching
+        if id(executor) in self._instrumented_thread_pools:
+            return
+
+        logger.debug(f"Instrumenting ThreadPoolExecutor {id(executor)}")
+        original_submit = executor.submit
+
+        def traced_submit(fn, *args, **kwargs):
+            # Capture the current span context from the submitting thread
+            parent_span = get_current_span()
+
+            def wrapped_fn(*inner_args, **inner_kwargs):
+                # Set the captured context as the active span in the new thread
+                set_current_span(parent_span)
+                try:
+                    return fn(*inner_args, **inner_kwargs)
+                finally:
+                    # Clean up the context after the function completes
+                    set_current_span(None)
+
+            return original_submit(wrapped_fn, *args, **kwargs)
+
+        executor.submit = traced_submit
+        self._instrumented_thread_pools.add(id(executor))
+
+
+@contextlib.contextmanager
+def trace(
+    operation_name: str,
+    kind: SpanKind = SpanKind.INTERNAL,
+    tags: Optional[Dict[str, Any]] = None,
+):
+    """A context manager for creating and finishing spans automatically."""
+    tracer = Tracer()
+    span = tracer.start_span(operation_name=operation_name, kind=kind, tags=tags)
+    error = None
+    try:
+        yield span
+    except Exception as e:
+        error = e
+        raise
+    finally:
+        tracer.finish_span(span, error=error)
