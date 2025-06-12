@@ -1,42 +1,40 @@
 [build-system]
-requires = ["setuptools>=61.0", "wheel"]
+requires = ["setuptools>=61.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "distributed-task-tracer"
-version = "0.1.0"
+name = "dttracer"
+version = "0.2.0"
+authors = [
+  { name="Your Name", email="you@example.com" },
+]
 description = "A distributed tracing and debugging toolkit for CLI-based task pipelines and workflows."
 readme = "README.md"
 requires-python = ">=3.8"
-license = {text = "MIT"}
-authors = [
-    {name = "Your Name", email = "you@example.com"},
-]
 classifiers = [
     "Programming Language :: Python :: 3",
     "License :: OSI Approved :: MIT License",
     "Operating System :: OS Independent",
 ]
 dependencies = [
+    "click",
+    "rich",
     "textual>=0.41.0",
-    "rich>=13.0.0",
-    "requests>=2.28.0",
-    "opentelemetry-api>=1.20.0",
-    "opentelemetry-exporter-otlp>=1.20.0",
-    "prometheus-client>=0.17.0",
+    "flask",
+    "requests",
+    "opentelemetry-api",
+    "prometheus-client",
 ]
 
 [project.optional-dependencies]
-test = [
-    "pytest>=7.0.0",
-    "pytest-mock>=3.10.0",
+exporters = [
+    "prometheus-client",
+    "opentelemetry-exporter-otlp",
 ]
 
 [project.scripts]
-dttracer = "dttracer.cli:main"
+dttracer = "dttracer.cli:cli"
 
-[tool.setuptools.packages.find]
-where = ["src"]
-
-[tool.setuptools.package-dir]
-"" = "src"
+[project.urls]
+Homepage = "https://github.com/your-username/distributed-task-tracer"
+Issues = "https://github.com/your-username/distributed-task-tracer/issues"

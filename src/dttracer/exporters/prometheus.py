@@ -1,49 +1,85 @@
-"""Prometheus metrics exporter for dttracer."""
-
 import time
-from prometheus_client import start_http_server, Summary, Histogram, Gauge, Counter
+from prometheus_client import start_http_server, Counter, Histogram, Gauge, CollectorRegistry, generate_latest, CONTENT_TYPE_LATEST
 
-from dttracer.exporters.base import BaseExporter, Span
+from .base import BaseExporter
+from ..span import Span
 
 
 class PrometheusExporter(BaseExporter):
-    """Exports span and performance metrics to a Prometheus server."""
+    """Exports span and performance metrics in the Prometheus format."""
 
     def __init__(self, port: int = 8000):
-        self.port = port
-        self.spans_processed = Counter('dttracer_spans_processed_total', 'Total number of spans processed')
-        self.span_duration = Histogram('dttracer_span_duration_seconds', 'Time spent processing spans')
-        self.active_tasks = Gauge('dttracer_active_tasks', 'Number of currently active tasks')
+        """
+        Initializes the Prometheus exporter.
+
+        Args:
+            port: The port to expose the metrics endpoint on.
+        """
+        self._port = port
+        self._registry = CollectorRegistry()
+        self._init_metrics()
+
+    def _init_metrics(self):
+        """Initializes the Prometheus metric definitions."""
+        self._spans_total = Counter(
+            'dttracer_spans_total',
+            'Total number of traced spans',
+            ['service_name', 'operation_name'],
+            registry=self._registry
+        )
+
+        self._span_duration = Histogram(
+            'dttracer_span_duration_seconds',
+            'Duration of traced spans in seconds',
+            ['service_name', 'operation_name'],
+            registry=self._registry
+        )
+
+        self._spans_active = Gauge(
+            'dttracer_spans_active',
+            'Number of currently active spans',
+            ['service_name', 'operation_name'],
+            registry=self._registry
+        )
+
+        self._spans_error_total = Counter(
+            'dttracer_spans_error_total',
+            'Total number of traced spans that resulted in an error',
+            ['service_name', 'operation_name'], 'error_type',
+            registry=self._registry
+        )
 
     def export(self, span: Span):
-        """Export a single span to Prometheus metrics."""
-        start_time = time.time()
-        self.spans_processed.inc()
-        
-        # Calculate duration in seconds
-        duration = (span.end_time - span.start_time) / 1e9
-        self.span_duration.observe(duration)
+        """Exports a single span as Prometheus metrics."""
+        if not span.end_time:
+            # This is an active span, increment the gauge
+            self._spans_active.labels(
+                service_name=span.service_name,
+                operation_name=span.operation_name
+            ).inc()
+            return
 
-        # Example of a dynamic gauge for active tasks per operation
-        # This assumes a convention where the operation name ends with '.start' or '.end'
-        if span.operation_name.endswith('.start'):
-            self.active_tasks.inc()
-        elif span.operation_name.endswith('.end'):
-            self.active_tasks.dec()
+        # This is a finished span, record duration and totals
+        duration_seconds = (span.end_time - span.start_time) / 1e9
 
-        # A more realistic implementation would involve creating and managing
-        # Histogram/Gauge objects for each unique operation name.
-        # For simplicity, we are using generic metrics here.
+        self._spans_total.labels(
+            service_name=span.service_name,
+            operation_name=span.operation_name
+        ).inc()
 
-        # Placeholder for more complex metric extraction, e.g., from span.tags
-        # if 'error' in span.tags:
-        #     error_counter.labels(error_type=span.tags['error']).inc()
+        self._span_duration.labels(
+            service_name=span.service_name,
+            operation_name=span.operation_name
+        ).observe(duration_seconds)
 
-    def start(self):
-        """Start the Prometheus HTTP server."""
-        start_http_server(self.port)
+        if span.status.code != 0:
+            self._spans_error_total.labels(
+                service_name=span.service_name,
+                operation_name=span.operation_name,
+                error_type=span.status.message or 'Unknown'
+            ).inc()
 
-    def shutdown(self):
-        """Shutdown the exporter."""
-        # prometheus_client does not provide a shutdown function for the HTTP server.
-        pass
+    def run_server(self):
+        """Starts the Prometheus HTTP server."""
+        start_http_server(self._port, registry=self._registry)
+        print(f"Prometheus exporter started on port {self._port}")
