@@ -1,73 +1,126 @@
-"""Performance profiling exporter.
+"""Performance-specific exporter for dttracer.
 
-Exports trace data to performance profiling tools or formats,
-allowing for deeper analysis of task execution characteristics.
+Generates performance reports and metrics.
 """
 
-import logging
-from typing import Any, Dict, List, Optional
+import time
+from typing import List, Dict, Any, Optional
 
-from ..exporters.base import Exporter, Span
-
-log = logging.getLogger(__name__)
-
-# Define custom logger for performance exporter
-perf_logger = logging.getLogger("dttracer.exporter.performance")
+from .base import Exporter
+from ..span import Span
+from ..settings import settings
 
 
-class PerformanceProfiler(Exporter):
-    """Exports spans in a format suitable for performance profiling.
+class PerformanceExporter(Exporter):
+    """Exports trace data focused on performance metrics."""
 
-    This exporter can be configured to target different profiling tools or
-    output raw data for custom analysis. By default, it formats spans
-    to a human-readable representation and logs them, but it can be
-    extended to integrate with specific profilers.
-    """
-
-    def __init__(self, config: Optional[Dict[str, Any]] = None):
-        """Initializes the PerformanceProfiler.
+    def __init__(self, output_format: str = "log"):
+        """Initialize the performance exporter.
 
         Args:
-            config: A dictionary of configuration options for the exporter.
+            output_format: The format for the performance report.
+                Supported formats: 'log', 'prometheus'.
         """
-        super().__init__(config=config or {})
-        self.spans: List[Span] = []
-        self.operation_counts: Dict[str, int] = {}
-        perf_logger.info("Performance profiler initialized.")
+        self.output_format = output_format.lower()
+        if self.output_format not in ("log", "prometheus"):
+            raise ValueError(
+                "Invalid output_format. Supported formats are 'log' and 'prometheus'."
+            )
 
     def export(self, spans: List[Span]) -> None:
-        """Processes and records spans for performance analysis.
+        """Exports a list of spans as performance metrics.
 
-        For this example, it aggregates statistics and logs a summary.
-        In a real-world scenario, this method might:
-        - Generate a pstat file for `cProfile`.
-        - Write data in a format for a flamegraph tool (e.g., `flamegraph.pl`).
-        - Send data to an external APM service's performance profiling endpoint.
+        This method aggregates spans to create a performance report.
+        It can print a human-readable summary to the logs or format
+        the data for scraping by a Prometheus server.
 
         Args:
-            spans: A list of Span objects to be exported.
+            spans: The list of spans to export.
         """
-        perf_logger.debug("Exporting %d spans for performance profiling.", len(spans))
-        self.spans.extend(spans)
+        if self.output_format == "log":
+            self._log_performance_summary(spans)
+        elif self.output_format == "prometheus":
+            self._export_for_prometheus(spans)
+
+    def _log_performance_summary(self, spans: List[Span]) -> None:
+        """Generates and logs a human-readable performance summary."""
+        if not spans:
+            settings.logger.info("No spans to report for performance summary.")
+            return
+
+        stats: Dict[str, Dict[str, float]] = {}
         for span in spans:
-            self.operation_counts[span.operation_name] = self.operation_counts.get(span.operation_name, 0) + 1
+            op_name = span.operation_name
+            duration = span.end_time - span.start_time
 
-        # Log a summary of performance data
-        perf_logger.info("Performance profiling summary:")
-        for op_name, count in sorted(self.operation_counts.items()):
-            perf_logger.info("  - Operation '%s': %d executions", op_name, count)
+            if op_name not in stats:
+                stats[op_name] = {
+                    "total_duration": 0.0,
+                    "count": 0,
+                    "min_duration": float("inf"),
+                    "max_duration": 0.0,
+                }
 
-    def flush(self) -> None:
-        """Flushes any buffered data to the profiling backend.
+            stats[op_name]["total_duration"] += duration
+            stats[op_name]["count"] += 1
+            stats[op_name]["min_duration"] = min(stats[op_name]["min_duration"], duration)
+            stats[op_name]["max_duration"] = max(stats[op_name]["max_duration"], duration)
 
-        This method ensures that all collected spans are processed and
-        written out. For this simple implementation, the data is logged
-        during `export`, so `flush` is a no-op. It would be critical
-        for exporters that batch data before sending.
-        """
-        perf_logger.debug("Flushing performance profiler.")
-        # In a real implementation, this would send aggregated data to a tool.
-        # For now, we just clear our internal state.
-        self.spans.clear()
-        self.operation_counts.clear()
-        perf_logger.info("Performance profiler flushed.")
+        if not stats:
+            return
+
+        settings.logger.info("--- Performance Summary ---")
+        for op_name, data in stats.items():
+            avg_duration = data["total_duration"] / data["count"]
+            settings.logger.info(
+                f"Operation '{op_name}': "
+                f"Count={data['count']}, "
+                f"Avg Duration={avg_duration:.4f}s, "
+                f"Min={data['min_duration']:.4f}s, "
+                f"Max={data['max_duration']:.4f}s"
+            )
+        settings.logger.info("--------------------------")
+
+    def _export_for_prometheus(self, spans: List[Span]) -> None:
+        """Formats span metrics for Prometheus to scrape."""
+        if not spans:
+            settings.logger.debug("No spans to report for Prometheus exporter.")
+            return
+
+        stats: Dict[str, Dict[str, float]] = {}
+        for span in spans:
+            op_name = span.operation_name.replace(" ", "_").replace("/", "_")
+            duration_ms = (span.end_time - span.start_time) * 1000
+            tags = {
+                "service_name": span.service_name,
+                "operation_name": span.operation_name,
+            }
+            # Sanitize tag values for Prometheus format
+            safe_tags = {
+                k.replace(" ", "_"): str(v).replace(" ", "_").replace("\"", "\\"")
+                for k, v in tags.items()
+            }
+            tag_str = ",".join([f'{k}="{v}"' for k, v in safe_tags.items()])
+
+            duration_metric_name = f"dttracer_span_duration_ms{{ {tag_str} }}"
+            count_metric_name = f"dttracer_span_count_total{{ {tag_str} }}"
+
+            if duration_metric_name not in stats:
+                stats[duration_metric_name] = 0
+                stats[count_metric_name] = 0
+
+            stats[duration_metric_name] = duration_ms
+            stats[count_metric_name] += 1
+
+        prometheus_metrics = [
+            "# HELP dttracer_span_duration_ms The duration of a span in milliseconds."
+            "# TYPE dttracer_span_duration_ms gauge"
+            "# HELP dttracer_span_count_total The total count of spans."
+            "# TYPE dttracer_span_count_total counter"
+        ]
+
+        for metric_name, value in stats.items():
+            prometheus_metrics.append(f"{metric_name} {value}")
+
+        output = "\n".join(prometheus_metrics)
+        settings.logger.info(f"Prometheus metrics:\n{output}")
