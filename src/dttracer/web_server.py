@@ -1,92 +1,100 @@
+from .ui.web import ViewController
+from .collector import get_collector
+from .transport import listen_for_updates
 import json
-import asyncio
-from typing import Dict, Any, Callable, Optional
-from datetime import datetime
+from http.server import HTTPServer, BaseHTTPRequestHandler
+from urllib.parse import urlparse, parse_qs
 
-import websockets
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
-from fastapi.responses import HTMLResponse
-from fastapi.staticfiles import StaticFiles
-from starlette.websockets import WebSocketState
 
-from .settings import get_settings
+# --- Global State ---
+# Simple in-memory store for trace data. In a real-world scenario,
+# this would be replaced by a more robust storage like Redis or a database.
+TRACES = {}
 
-settings = get_settings()
 
-app = FastAPI()
+# --- Data Handling ---
 
-class ConnectionManager:
-    def __init__(self):
-        # Store active connections by client ID (e.g., 'ui', 'tui')
-        self.active_connections: Dict[str, WebSocket] = {}
-        self.handlers: Dict[str, Callable[[Dict[str, Any]], None]] = {}
+# The view controller is now responsible for data logic.
+# We initialize it once.
+_collector = get_collector()
+_view_controller = ViewController(_collector)
 
-    async def connect(self, websocket: WebSocket, client_id: str):
-        await websocket.accept()
-        if client_id in self.active_connections:
-            # If a client with the same ID connects, close the old one.
-            old_ws = self.active_connections.pop(client_id)
-            if old_ws.client_state != WebSocketState.DISCONNECTED:
-                await old_ws.close(code=1008, reason="New client connected with the same ID.")
-        self.active_connections[client_id] = websocket
+def update_traces(span_data):
+    """Callback for the transport layer to update our global trace store."""
+    global TRACES
+    span_id = span_data.get('span_id')
+    if span_id:
+        TRACES[span_id] = span_data
+    # Optional: clear old data periodically to prevent memory leaks
 
-    def disconnect(self, client_id: str):
-        self.active_connections.pop(client_id, None)
+# --- HTTP Server ---
+class TracerAPIHandler(BaseHTTPRequestHandler):
+    def _set_cors_headers(self):
+        """Sets headers for Cross-Origin Resource Sharing."""
+        self.send_header('Access-Control-Allow-Origin', '*')
+        self.send_header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
+        self.send_header('Access-Control-Allow-Headers', 'Content-Type')
 
-    async def send_personal_message(self, message: str, client_id: str):
-        if client_id in self.active_connections:
-            websocket = self.active_connections[client_id]
-            if websocket.client_state == WebSocketState.CONNECTED:
-                await websocket.send_text(message)
+    def do_OPTIONS(self):
+        self.send_response(200)
+        self._set_cors_headers()
+        self.end_headers()
 
-    async def broadcast(self, message: str):
-        for connection in list(self.active_connections.values()):
-            if connection.client_state == WebSocketState.CONNECTED:
-                try:
-                    await connection.send_text(message)
-                except Exception as e:
-                    print(f"Error sending to websocket: {e}")
+    def do_GET(self):
+        """Handles GET requests to fetch trace data."""
+        parsed_path = urlparse(self.path)
+        path = parsed_path.path
 
-manager = ConnectionManager()
+        # Delegate request handling to the ViewController
+        data, headers = _view_controller.handle_request(path)
 
-def register_websocket_handler(handler_name: str, handler: Callable[[Dict[str, Any]], None]):
-    """Registers a handler for incoming websocket messages."""
-    manager.handlers[handler_name] = handler
-    print(f"Registered handler for '{handler_name}'")
+        if 'error' in data:
+            self.send_error(404, "Endpoint not found")
+            return
+            
+        self.send_response(200)
+        self._set_cors_headers()
+        for key, value in headers.items():
+            self.send_header(key, value)
+        self.end_headers()
+        self.wfile.write(json.dumps(data, indent=2).encode('utf-8'))
 
-async def notify_frontend(payload: Dict[str, Any]):
-    """Sends a payload to the connected frontend (if any)."""
-    message = json.dumps(payload)
-    # Typically, we broadcast to the 'web' client.
-    await manager.send_personal_message(message, "web")
+    def do_POST(self):
+        """Handles POST requests to receive new span data."""
+        if self.path != '/spans':
+            self.send_error(404, "Endpoint not found")
+            return
 
-@app.websocket("/ws/{client_id}")
-async def websocket_endpoint(websocket: WebSocket, client_id: str):
-    await manager.connect(websocket, client_id)
+        content_length = int(self.headers['Content-Length'])
+        post_data = self.rfile.read(content_length)
+        try:
+            span_data = json.loads(post_data.decode('utf-8'))
+            update_traces(span_data)
+            self.send_response(201)
+            self.send_header('Content-type', 'application/json')
+            self._set_cors_headers()
+            self.end_headers()
+            self.wfile.write(b'{"status": "ok"}')
+        except (json.JSONDecodeError, TypeError):
+            self.send_error(400, "Invalid JSON")
+
+
+def run_server(port=8080):
+    """Starts the HTTP server and the listener for background trace updates."""
+    server_address = ('', port)
+    httpd = HTTPServer(server_address, TracerAPIHandler)
+    print(f"Starting web server on port {port}...")
+    print("Access the UI at:")
+    print(f"  - Web UI: http://localhost:{port}/") # We'll add a static file server later
+    
+    # Start the background listener to receive traces from other processes
+    # This would typically run in a separate thread.
+    # For simplicity, we'll mention it conceptually.
+    print("Listening for trace updates...")
+    # listen_for_updates(update_traces) # This is a placeholder for the real implementation
+
     try:
-        while True:
-            data = await websocket.receive_text()
-            try:
-                message = json.loads(data)
-                print(f"Received message from {client_id}: {message}")
-
-                # Use a 'type' field in the message to dispatch
-                handler_type = message.get("type")
-                if handler_type and handler_type in manager.handlers:
-                    manager.handlers[handler_type](message)
-                else:
-                    print(f"No handler for message type '{handler_type}'")
-
-            except json.JSONDecodeError:
-                print(f"Received invalid JSON from {client_id}")
-            except Exception as e:
-                print(f"Error handling message from {client_id}: {e}")
-                # Could send an error message back if needed
-                # await websocket.send_text(json.dumps({"error": str(e)}))
-
-    except WebSocketDisconnect:
-        manager.disconnect(client_id)
-        print(f"Client {client_id} disconnected.")
-    except Exception as e:
-        print(f"WebSocket error for client {client_id}: {e}")
-        manager.disconnect(client_id)
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        print("\nShutting down server.")
+        httpd.server_close()
