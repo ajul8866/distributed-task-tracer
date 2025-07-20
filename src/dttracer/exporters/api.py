@@ -1,53 +1,46 @@
+"""Exporter for sending trace data to a custom API endpoint."""
 import json
-import logging
-from typing import Any, Dict
-
-import requests
-
-from dttracer.exporters.base import ExporterBase
-from dttracer.settings import CollectorSettings
-
-logger = logging.getLogger(__name__)
+import aiohttp
+from .base import BaseExporter
+from ..span import Span
+from ..settings import SETTINGS
 
 
-class APIExporter(ExporterBase):
-    def __init__(self, settings: CollectorSettings):
-        super().__init__(settings)
-        self.endpoint = settings.collector_api_endpoint
-        self.api_key = settings.collector_api_key
-        self.session = requests.Session()
+class APIExporter(BaseExporter):
+    """Exports spans to a configured API endpoint."""
 
-    def export(self, data: Dict[str, Any]):
-        if not self.endpoint:
-            logger.warning(
-                "API exporter endpoint not configured. Skipping export."
-            )
-            return
+    def __init__(self, endpoint_url: str, api_key: str | None = None):
+        """Initialize the exporter with an API endpoint."""
+        self.endpoint_url = endpoint_url
+        self.api_key = api_key
+        self.session: aiohttp.ClientSession | None = None
 
-        headers = {
-            "Content-Type": "application/json",
-            "X-API-KEY": self.api_key,
+    async def export(self, span: Span):
+        """Export a single span."""
+        if not self.session:
+            self.session = aiohttp.ClientSession()
+        headers = {'Content-Type': 'application/json'}
+        if self.api_key:
+            headers['Authorization'] = f'Bearer {self.api_key}'
+        payload = {
+            'trace_id': span.trace_id,
+            'span_id': span.span_id,
+            'parent_span_id': span.parent_span_id,
+            'operation_name': span.operation_name,
+            'start_time': span.start_time.isoformat(),
+            'end_time': span.end_time.isoformat(),
+            'tags': span.tags,
+            'logs': span.logs,
         }
-        try:
-            response = self.session.post(
-                self.endpoint,
-                data=json.dumps(data),
-                headers=headers,
-                timeout=self.settings.http_timeout,
-            )
-            response.raise_for_status()
-        except requests.exceptions.RequestException as e:
-            logger.error(
-                "Failed to export data to API at %s: %s",
-                self.endpoint,
-                e,
-            )
-        except json.JSONEncodeError as e:
-            logger.error(
-                "Failed to encode data to JSON for API export: %s", e
-            )
-        except Exception as e:
-            # Catch any other unexpected exceptions during export
-            logger.error(
-                "An unexpected error occurred during API export: %s", e
-            )
+        async with self.session.post(
+            self.endpoint_url, headers=headers, data=json.dumps(payload)
+        ) as response:
+            if response.status >= 400:
+                # TODO: Implement proper error handling/retry logic
+                print(f"Failed to export span: {response.status}")
+
+    async def close(self):
+        """Close the aiohttp session."""
+        if self.session:
+            await self.session.close()
+            self.session = None
