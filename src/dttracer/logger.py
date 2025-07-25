@@ -1,39 +1,58 @@
+"""Logger configuration for dttracer.
+
+Provides a central logger instance with consistent formatting.
+"""
+
 import logging
-from .context import current_span
+import sys
+
+# Define a custom formatter for better readability
+LOG_FORMAT = "%(asctime)s | %(levelname)-8s | %(name)s | %(message)s"
+DATE_FORMAT = "%Y-%m-%d %H:%M:%S"
+
+# Create a formatter instance
+_formatter = logging.Formatter(LOG_FORMAT, datefmt=DATE_FORMAT)
 
 
-class DTTLogHandler(logging.Handler):
+def get_logger(name: str) -> logging.Logger:
+    """Configures and returns a logger instance.
+
+    Ensures that repeated calls with the same name return the same
+    configured logger, preventing duplicate handlers.
+
+    Args:
+        name: The name for the logger, typically __name__.
+
+    Returns:
+        A configured logging.Logger instance.
     """
-    A logging handler that injects tracing information into log records.
+    logger = logging.getLogger(name)
 
-    It adds the trace_id and span_id of the currently active span from the
-    `dttracer.context` to the log record's `extra` dictionary. This allows
-    downstream formatters or logging systems to correlate logs with specific
-    spans in a distributed trace.
-    """
+    # If the logger already has handlers, it's already configured.
+    if logger.handlers:
+        return logger
 
-    def emit(self, record):
-        """Injects tracing info into the record and passes it to the next handler."""
-        span = current_span()
-        if span:
-            # Use a prefix to avoid collisions with other attributes
-            record.__dict__.update({
-                'dttracer_trace_id': span.trace_id,
-                'dttracer_span_id': span.span_id,
-            })
-        # The base Handler's emit method would normally format and handle the record,
-        # but for an in-process handler like this, we modify the record in-place
-        # and let the rest of the logging pipeline (e.g., other handlers) take over.
-        # No super().emit(record) call is needed.
+    # Set the logging level from the environment or default to INFO.
+    log_level = logging.INFO
+    if logging.getLevelName("DEBUG") == "DEBUG":
+        # We are in a development environment, check for debug mode
+        import os
+        if os.getenv("DTTRACER_DEBUG"):
+            log_level = logging.DEBUG
 
+    logger.setLevel(log_level)
 
-def get_logger(name):
-    """
-    Factory function to get a standard logger.
+    # Create a stream handler to write to stdout
+    stream_handler = logging.StreamHandler(sys.stdout)
+    stream_handler.setLevel(log_level)
 
-    While this function returns a standard logger, developers should ensure
-    that an instance of `DTTLogHandler` is added to the logger's handlers
-    to enable tracing correlation. This is typically done during application
-    or library initialization.
-    """
-    return logging.getLogger(name)
+    # Set the formatter for the handler
+    stream_handler.setFormatter(_formatter)
+
+    # Add the handler to the logger
+    logger.addHandler(stream_handler)
+
+    # Prevent log messages from propagating to the root logger
+    logger.propagate = False
+
+    return logger
