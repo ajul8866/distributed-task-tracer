@@ -1,94 +1,69 @@
-"""Context management for distributed tracing.
+"""Distributed context management for dttracer."""
 
-This module provides thread-local storage for the current active span.
-It's a lightweight mechanism for implicitly passing trace context
-down a call stack, avoiding the need to manually pass span objects.
-
-This is primarily used by the library's instrumentation, but can also
-be used directly in user applications.
-"""
-
-import threading
+import os
 from typing import Optional
+from dataclasses import dataclass, field
 
-from dttracer.span import Span
-
-# A thread-local storage variable to hold the currently active span.
-# This ensures that spans are correctly isolated in multi-threaded
-# applications.
-_thread_local: threading.local = threading.local()
+TRACE_ID_ENV_VAR = "DTTRACER_TRACE_ID"
+SPAN_ID_ENV_VAR = "DTTRACER_SPAN_ID"
+BAGGAGE_PREFIX = "DTTRACER_BAGGAGE_"
 
 
-def get_active_span() -> Optional[Span]:
-    """Retrieve the currently active span from the local context.
-
-    Returns:
-        The active Span if one has been set, otherwise None.
-    """
-    return getattr(_thread_local, "active_span", None)
-
-
-def set_active_span(span: Span) -> None:
-    """Set the active span in the local context.
-
-    This is called automatically by `Tracer.start_span`.
-
-    Args:
-        span: The Span to set as active.
-    """
-    _thread_local.active_span = span
-
-
-def clear_active_span() -> None:
-    """Clear the currently active span from the local context."""
-    if hasattr(_thread_local, "active_span"):
-        del _thread_local.active_span
-
-
+@dataclass(frozen=True)
 class Context:
-    """A context manager for setting the active span for a block of code.
+    """A trace context, containing a trace ID and a span ID."""
+    trace_id: str
+    span_id: Optional[str] = None
+    baggage: dict = field(default_factory=dict)
 
-    This is useful for manually instrumenting a function or a code block.
-    When the context manager exits, the previous active span is restored.
+    def to_headers(self) -> dict:
+        """Serializes the context to a dictionary of headers."""
+        headers = {"trace-id": self.trace_id}
+        if self.span_id:
+            headers["span-id"] = self.span_id
+        # TODO: Serialize baggage items
+        return headers
 
-    Example:
-        >>> tracer = get_tracer()
-        >>> parent_span = tracer.start_span('parent-operation')
-        >>> with Context(parent_span):
-        ...     child_span = tracer.start_span('child-operation')
-        ...     # ... do work ...
-        ...     child_span.finish()
-        >>> parent_span.finish()
+    @classmethod
+    def from_headers(cls, headers: dict) -> "Context":
+        """Deserializes the context from a dictionary of headers."""
+        trace_id = headers.get("trace-id")
+        span_id = headers.get("span-id")
+        # TODO: Deserialize baggage items
+        return cls(trace_id=trace_id, span_id=span_id)
+
+
+_local_context: Optional[Context] = None
+
+
+def set_current(context: Context) -> None:
+    """Sets the current active context for the execution scope."""
+    global _local_context
+    _local_context = context
+
+
+def get_current() -> Optional[Context]:
+    """Retrieves the current active context."""
+    # First, check for context in environment variables, set by the CLI proxy.
+    if TRACE_ID_ENV_VAR in os.environ:
+        trace_id = os.environ[TRACE_ID_ENV_VAR]
+        span_id = os.environ.get(SPAN_ID_ENV_VAR)
+        return Context(trace_id=trace_id, span_id=span_id)
+
+    # Fallback to the in-memory context if available.
+    return _local_context
+
+
+def get_current_for_instrumentation() -> Optional[Context]:
+    """Retrieves the current active context for instrumentation purposes.
+    This function prioritizes the local thread/process context over environment
+    variables to avoid inheriting a parent span's ID when starting a new, independent
+    trace within the same process.
     """
+    return _local_context
 
-    def __init__(self, span: Span):
-        """Initialize the context manager.
 
-        Args:
-            span: The span to be set as active within the context.
-        """
-        self.span = span
-        self.previous_span: Optional[Span] = None
-
-    def __enter__(self) -> "Context":
-        """Enter the context, setting the active span.
-
-        Returns:
-            The context manager instance.
-        """
-        self.previous_span = get_active_span()
-        set_active_span(self.span)
-        return self
-
-    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
-        """Exit the context, restoring the previous active span.
-
-        Args:
-            exc_type: The type of the exception that caused the context to be exited.
-            exc_val: The exception instance.
-            exc_tb: The exception traceback.
-        """
-        if self.previous_span:
-            set_active_span(self.previous_span)
-        else:
-            clear_active_span()
+def clear() -> None:
+    """Clears the current active context."""
+    global _local_context
+    _local_context = None
