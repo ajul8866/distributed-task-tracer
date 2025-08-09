@@ -1,84 +1,116 @@
+"""Defines the Span and SpanEvent data structures.
+
+A Span represents a single operation within a trace. It contains a name,
+time information, and other metadata. Spans can be nested to form a
+call hierarchy.
+
+A SpanEvent is a point-in-time event that occurs within a span's duration,
+such as a log message or an exception.
+"""
+
 import time
-from typing import Optional, Dict, Any
-from enum import Enum
-from .context import Context
+from typing import Any, Dict, List, Optional
 
 
-class SpanKind(Enum):
-    INTERNAL = 0
-    SERVER = 1
-    CLIENT = 2
-    PRODUCER = 3
-    CONSUMER = 4
+class SpanEvent:
+    """Represents an event that occurred on a span."""
+
+    def __init__(
+        self,
+        name: str,
+        timestamp: Optional[float] = None,
+        attributes: Optional[Dict[str, Any]] = None,
+    ):
+        """Initializes a SpanEvent.
+
+        Args:
+            name: The name of the event.
+            timestamp: The timestamp of the event in seconds since the epoch.
+                If None, the current time is used.
+            attributes: A dictionary of attributes for the event.
+        """
+        self.name = name
+        self.timestamp = timestamp or time.time()
+        self.attributes = attributes or {}
 
 
 class Span:
+    """Represents a single operation in a distributed trace.
+
+    It records the start and end time of the operation, along with
+    metadata such as tags and logs.
+    """
+
     def __init__(
         self,
-        trace_id: str,
-        span_id: str,
-        name: str,
-        kind: SpanKind,
-        start_time: float,
-        parent_context: Optional[Context] = None,
+        operation_name: str,
+        context: Any,  # Placeholder for context object
+        parent: Optional["Span"] = None,
     ):
-        self.trace_id = trace_id
-        self.span_id = span_id
-        self.parent_span_id = parent_context.span_id if parent_context else None
-        self.name = name
-        self.kind = kind
-        self.start_time = start_time
+        """Initializes a Span.
+
+        Args:
+            operation_name: The name of the operation being traced.
+            context: The tracing context.
+            parent: The parent span, if this is a child span.
+        """
+        self.operation_name = operation_name
+        self.context = context
+        self.parent = parent
+        self.start_time: Optional[float] = None
         self.end_time: Optional[float] = None
-        self.attributes: Dict[str, Any] = {}
-        self.events: List[Dict[str, Any]] = []
-        self.status: Optional[Dict[str, Any]] = None
-        self._is_recording: bool = True
+        self.tags: Dict[str, Any] = {}
+        self.logs: List[SpanEvent] = []
+        self._status: str = "ok"
 
-    def set_attributes(self, attributes: Dict[str, Any]) -> None:
-        if not self.is_recording():
-            return
-        self.attributes.update(attributes)
+    def start(self) -> None:
+        """Starts the span, recording the start time."""
+        self.start_time = time.time()
 
-    def add_event(self, name: str, attributes: Optional[Dict[str, Any]] = None) -> None:
-        if not self.is_recording():
-            return
-        event = {"name": name, "timestamp": time.time(), "attributes": attributes or {}}
-        self.events.append(event)
+    def finish(self) -> None:
+        """Finishes the span, recording the end time."""
+        self.end_time = time.time()
 
-    def set_status(self, code: int, message: Optional[str] = None) -> None:
-        if not self.is_recording():
-            return
-        self.status = {"code": code, "message": message}
+    def set_tag(self, key: str, value: Any) -> None:
+        """Sets a tag on the span.
 
-    def end(self) -> None:
-        if not self.is_recording():
-            return
-        if self.end_time is None:
-            self.end_time = time.time()
+        Args:
+            key: The tag key.
+            value: The tag value.
+        """
+        self.tags[key] = value
 
-    def get_context(self) -> Context:
-        return Context(trace_id=self.trace_id, span_id=self.span_id, is_sampled=self.is_recording())
+    def log_event(self, name: str, attributes: Optional[Dict[str, Any]] = None) -> None:
+        """Records an event that occurred within the span.
+
+        Args:
+            name: The name of the event.
+            attributes: A dictionary of attributes for the event.
+        """
+        self.logs.append(SpanEvent(name, attributes=attributes))
+
+    def set_error(self, message: str) -> None:
+        """Marks the span as having an error.
+
+        Args:
+            message: The error message.
+        """
+        self._status = "error"
+        self.set_tag("error", True)
+        self.set_tag("error.message", message)
+        self.log_event("error", {"message": message})
 
     def to_dict(self) -> Dict[str, Any]:
-        # Non-sampled spans are not serialized for transport
-        if not self.is_recording():
-            raise ValueError("Cannot serialize a non-recording span.")
-
+        """Serializes the span to a dictionary."""
         return {
-            "trace_id": self.trace_id,
-            "span_id": self.span_id,
-            "parent_span_id": self.parent_span_id,
-            "name": self.name,
-            "kind": self.kind.name,
+            "operation_name": self.operation_name,
+            "trace_id": self.context.trace_id,
+            "span_id": self.context.span_id,
+            "parent_span_id": self.parent.context.span_id if self.parent else None,
             "start_time": self.start_time,
             "end_time": self.end_time,
-            "attributes": self.attributes,
-            "events": self.events,
-            "status": self.status,
+            "duration": (self.end_time or 0) - (self.start_time or 0),
+            "tags": self.tags,
+            "logs": [log.__dict__ for log in self.logs],
+            "status": self._status,
         }
-    
-    def set_recording(self, is_recording: bool) -> None:
-        self._is_recording = is_recording
-
-    def is_recording(self) -> bool:
-        return self._is_recording
