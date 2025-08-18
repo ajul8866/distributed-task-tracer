@@ -1,25 +1,38 @@
-"""
-Base class for trace exporters.
-
-Exporters are responsible for sending finished spans to a backend
-for storage, analysis, and visualization. This module defines the
-abstract interface that all exporters must implement.
-"""
+"""Base class for all exporters."""
 
 from abc import ABC, abstractmethod
-from typing import List
+from typing import Any, Dict, Optional
+
 from ..span import Span
+from ..settings import get_settings
 
 
 class Exporter(ABC):
-    """Abstract base class for all span exporters."""
+    """Abstract base class for exporting trace data."""
 
-    @abstractmethod
-    def export(self, spans: List[Span]) -> None:
-        """
-        Exports a batch of spans.
+    def __init__(self, options: Optional[Dict[str, Any]] = None):
+        """Initializes the Exporter.
 
         Args:
-            spans: A list of finished spans to be exported.
+            options: A dictionary of exporter-specific options.
         """
+        self.settings = get_settings()
+        self.options = options or {}
+
+    @abstractmethod
+    def export(self, spans: list[Span]) -> None:
+        """Exports a list of spans.
+
+        This method must be implemented by subclasses to handle the
+        actual transport or storage of the span data.
+
+        Args:
+            spans: A list of spans to export.
+        """
+        pass
+
+    @classmethod
+    @abstractmethod
+    def get_name(cls) -> str:
+        """Returns the unique name of the exporter."""
         pass
