@@ -1,6 +1,97 @@
-/* Stylesheet for the dttracer TUI */
+/* TUI Styles for dttracer */
 
-#main-grid {
+/* General Layout */
+Screen {
     layout: grid;
-    grid-size: 2;
+    grid-size: 2 2;
+}
+
+Header {
+    column-span: 2;
+    dock: top;
+    height: 3;
+    background: $panel;
+    color: $text;
+    text-align: center;
+    content-align: center middle;
+}
+Footer {
+    column-span: 2;
+    dock: bottom;
+    height: 3;
+    background: $panel;
+    color: $text;
+    text-align: center;
+    content-align: center middle;
+}
+
+MainContent {
+    row-span: 2;
+}
+Sidebar {
+    row-span: 2;
+    background: $panel;
+    padding: 1;
+}
+
+/* Widgets */
+TraceList {
+    height: 100%;
+    border: solid $primary;
+    scrollbar-gutter: stable;
+}
+
+TraceList > .trace-list-item {
+    padding: 0 1;
+}
+TraceList > .trace-list-item:hover {
+    background: $secondary;
+    color: $text;
+}
+TraceList > .trace-list-item.-selected {
+    background: $primary;
+    text-style: bold;
+}
+
+TaskGraph {
+    height: 100%;
+    border: solid $accent;
+}
+
+TaskGraph > GraphView {
+    background: $background;
+}
+
+TaskGraph .node {
+    background: $panel;
+    color: $text;
+    border: solid $accent;
+    text-align: center;
+    text-style: bold;
+}
+TaskGraph .node:hover {
+    background: $accent;
+    color: $background;
+}
+
+TaskGraph .edge {
+    color: $accent;
+    height: 1;
+}
+
+TraceDetails {
+    padding: 1;
+    background: $panel;
+    height: 100%;
+    border: solid $accent;
+}
+TraceDetails > * {
+    margin: 0 1;
+}
+
+ScrollingContainer {
+    scrollbar-size: 1 1;
+}
+Horizontal {
+    height: auto;
 }
