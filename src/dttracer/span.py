@@ -1,116 +1,67 @@
-"""Defines the Span and SpanEvent data structures.
-
-A Span represents a single operation within a trace. It contains a name,
-time information, and other metadata. Spans can be nested to form a
-call hierarchy.
-
-A SpanEvent is a point-in-time event that occurs within a span's duration,
-such as a log message or an exception.
-"""
-
+"""Defines the Span class for tracing individual operations."""
 import time
-from typing import Any, Dict, List, Optional
-
-
-class SpanEvent:
-    """Represents an event that occurred on a span."""
-
-    def __init__(
-        self,
-        name: str,
-        timestamp: Optional[float] = None,
-        attributes: Optional[Dict[str, Any]] = None,
-    ):
-        """Initializes a SpanEvent.
-
-        Args:
-            name: The name of the event.
-            timestamp: The timestamp of the event in seconds since the epoch.
-                If None, the current time is used.
-            attributes: A dictionary of attributes for the event.
-        """
-        self.name = name
-        self.timestamp = timestamp or time.time()
-        self.attributes = attributes or {}
+import uuid
+from typing import Optional, Dict, Any, List
+from . import settings
 
 
 class Span:
-    """Represents a single operation in a distributed trace.
+    """Represents a single operation in a trace.
 
-    It records the start and end time of the operation, along with
-    metadata such as tags and logs.
+    Spans are the core building block of a trace. They record
+    the start time, duration, and other metadata about an operation.
     """
 
     def __init__(
         self,
         operation_name: str,
-        context: Any,  # Placeholder for context object
-        parent: Optional["Span"] = None,
+        trace_id: Optional[str] = None,
+        parent_span_id: Optional[str] = None,
+        tags: Optional[Dict[str, Any]] = None,
     ):
-        """Initializes a Span.
-
-        Args:
-            operation_name: The name of the operation being traced.
-            context: The tracing context.
-            parent: The parent span, if this is a child span.
-        """
+        self.trace_id = trace_id or str(uuid.uuid4())
+        self.span_id = str(uuid.uuid4())
+        self.parent_span_id = parent_span_id
         self.operation_name = operation_name
-        self.context = context
-        self.parent = parent
-        self.start_time: Optional[float] = None
-        self.end_time: Optional[float] = None
-        self.tags: Dict[str, Any] = {}
-        self.logs: List[SpanEvent] = []
-        self._status: str = "ok"
-
-    def start(self) -> None:
-        """Starts the span, recording the start time."""
         self.start_time = time.time()
+        self.end_time: Optional[float] = None
+        self.tags = tags or {}
+        self.logs: List[Dict[str, Any]] = []
 
-    def finish(self) -> None:
-        """Finishes the span, recording the end time."""
-        self.end_time = time.time()
-
-    def set_tag(self, key: str, value: Any) -> None:
-        """Sets a tag on the span.
-
-        Args:
-            key: The tag key.
-            value: The tag value.
-        """
+    def set_tag(self, key: str, value: Any):
+        """Adds a tag to the span."""
         self.tags[key] = value
 
-    def log_event(self, name: str, attributes: Optional[Dict[str, Any]] = None) -> None:
-        """Records an event that occurred within the span.
+    def log_event(self, message: str, payload: Optional[Dict[str, Any]] = None):
+        """Logs an event with an optional payload."""
+        self.logs.append({"message": message, "payload": payload})
 
-        Args:
-            name: The name of the event.
-            attributes: A dictionary of attributes for the event.
+    def finish(self):
+        """Marks the end of the operation."""
+        if self.end_time is None:
+            self.end_time = time.time()
+
+    def duration_ms(self) -> float:
+        """Returns the duration of the span in milliseconds.
+
+        Returns:
+            The duration in milliseconds, or 0 if the span is not finished.
         """
-        self.logs.append(SpanEvent(name, attributes=attributes))
-
-    def set_error(self, message: str) -> None:
-        """Marks the span as having an error.
-
-        Args:
-            message: The error message.
-        """
-        self._status = "error"
-        self.set_tag("error", True)
-        self.set_tag("error.message", message)
-        self.log_event("error", {"message": message})
+        if self.end_time is None:
+            # Span is not finished, duration is from start to now.
+            return (time.time() - self.start_time) * 1000
+        return (self.end_time - self.start_time) * 1000
 
     def to_dict(self) -> Dict[str, Any]:
-        """Serializes the span to a dictionary."""
+        """Serializes the span to a dictionary for transport."""
         return {
+            "trace_id": self.trace_id,
+            "span_id": self.span_id,
+            "parent_span_id": self.parent_span_id,
             "operation_name": self.operation_name,
-            "trace_id": self.context.trace_id,
-            "span_id": self.context.span_id,
-            "parent_span_id": self.parent.context.span_id if self.parent else None,
             "start_time": self.start_time,
             "end_time": self.end_time,
-            "duration": (self.end_time or 0) - (self.start_time or 0),
+            "duration_ms": self.duration_ms(),
             "tags": self.tags,
-            "logs": [log.__dict__ for log in self.logs],
-            "status": self._status,
+            "logs": self.logs,
         }
