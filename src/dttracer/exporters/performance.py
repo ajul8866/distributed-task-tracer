@@ -1,126 +1,66 @@
-"""Performance-specific exporter for dttracer.
-
-Generates performance reports and metrics.
-"""
-
 import time
-from typing import List, Dict, Any, Optional
+import statistics
+from typing import List, Dict
 
-from .base import Exporter
+from .base import BaseExporter
 from ..span import Span
-from ..settings import settings
+from ..settings import PERFORMANCE_ANALYSIS_THRESHOLD_MS
 
+class PerformanceExporter(BaseExporter):
+    def __init__(self):
+        self.metrics = {}
 
-class PerformanceExporter(Exporter):
-    """Exports trace data focused on performance metrics."""
-
-    def __init__(self, output_format: str = "log"):
-        """Initialize the performance exporter.
-
-        Args:
-            output_format: The format for the performance report.
-                Supported formats: 'log', 'prometheus'.
-        """
-        self.output_format = output_format.lower()
-        if self.output_format not in ("log", "prometheus"):
-            raise ValueError(
-                "Invalid output_format. Supported formats are 'log' and 'prometheus'."
-            )
-
-    def export(self, spans: List[Span]) -> None:
-        """Exports a list of spans as performance metrics.
-
-        This method aggregates spans to create a performance report.
-        It can print a human-readable summary to the logs or format
-        the data for scraping by a Prometheus server.
-
-        Args:
-            spans: The list of spans to export.
-        """
-        if self.output_format == "log":
-            self._log_performance_summary(spans)
-        elif self.output_format == "prometheus":
-            self._export_for_prometheus(spans)
-
-    def _log_performance_summary(self, spans: List[Span]) -> None:
-        """Generates and logs a human-readable performance summary."""
-        if not spans:
-            settings.logger.info("No spans to report for performance summary.")
+    def export(self, trace_id: str, spans: List[Span]):
+        # Filter for completed spans with a non-None end_time
+        completed_spans = [s for s in spans if s.end_time is not None]
+        if not completed_spans:
             return
+            
+        trace_metrics = self._calculate_trace_metrics(completed_spans)
+        self.metrics[trace_id] = trace_metrics
+        self._print_slow_operations(completed_spans)
+        self._print_trace_summary(trace_id, trace_metrics)
 
-        stats: Dict[str, Dict[str, float]] = {}
+    def _calculate_trace_metrics(self, spans: List[Span]) -> Dict:
+        durations = [span.duration for span in spans]
+        total_duration = max(durations) if spans else 0
+
+        # Calculate span counts by kind
+        span_counts = {}
         for span in spans:
-            op_name = span.operation_name
-            duration = span.end_time - span.start_time
+            kind_name = span.kind.name if span.kind else 'UNKNOWN'
+            span_counts[kind_name] = span_counts.get(kind_name, 0) + 1
+            
+        return {
+            'total_spans': len(spans),
+            'total_duration_ms': total_duration * 1000,
+            'span_counts': span_counts,
+            'average_span_duration_ms': statistics.mean(durations) * 1000 if durations else 0,
+        }
 
-            if op_name not in stats:
-                stats[op_name] = {
-                    "total_duration": 0.0,
-                    "count": 0,
-                    "min_duration": float("inf"),
-                    "max_duration": 0.0,
-                }
-
-            stats[op_name]["total_duration"] += duration
-            stats[op_name]["count"] += 1
-            stats[op_name]["min_duration"] = min(stats[op_name]["min_duration"], duration)
-            stats[op_name]["max_duration"] = max(stats[op_name]["max_duration"], duration)
-
-        if not stats:
-            return
-
-        settings.logger.info("--- Performance Summary ---")
-        for op_name, data in stats.items():
-            avg_duration = data["total_duration"] / data["count"]
-            settings.logger.info(
-                f"Operation '{op_name}': "
-                f"Count={data['count']}, "
-                f"Avg Duration={avg_duration:.4f}s, "
-                f"Min={data['min_duration']:.4f}s, "
-                f"Max={data['max_duration']:.4f}s"
-            )
-        settings.logger.info("--------------------------")
-
-    def _export_for_prometheus(self, spans: List[Span]) -> None:
-        """Formats span metrics for Prometheus to scrape."""
-        if not spans:
-            settings.logger.debug("No spans to report for Prometheus exporter.")
-            return
-
-        stats: Dict[str, Dict[str, float]] = {}
-        for span in spans:
-            op_name = span.operation_name.replace(" ", "_").replace("/", "_")
-            duration_ms = (span.end_time - span.start_time) * 1000
-            tags = {
-                "service_name": span.service_name,
-                "operation_name": span.operation_name,
-            }
-            # Sanitize tag values for Prometheus format
-            safe_tags = {
-                k.replace(" ", "_"): str(v).replace(" ", "_").replace("\"", "\\"")
-                for k, v in tags.items()
-            }
-            tag_str = ",".join([f'{k}="{v}"' for k, v in safe_tags.items()])
-
-            duration_metric_name = f"dttracer_span_duration_ms{{ {tag_str} }}"
-            count_metric_name = f"dttracer_span_count_total{{ {tag_str} }}"
-
-            if duration_metric_name not in stats:
-                stats[duration_metric_name] = 0
-                stats[count_metric_name] = 0
-
-            stats[duration_metric_name] = duration_ms
-            stats[count_metric_name] += 1
-
-        prometheus_metrics = [
-            "# HELP dttracer_span_duration_ms The duration of a span in milliseconds."
-            "# TYPE dttracer_span_duration_ms gauge"
-            "# HELP dttracer_span_count_total The total count of spans."
-            "# TYPE dttracer_span_count_total counter"
+    def _print_slow_operations(self, spans: List[Span]):
+        slow_spans = [
+            span for span in spans 
+            if (span.duration * 1000) > PERFORMANCE_ANALYSIS_THRESHOLD_MS
         ]
 
-        for metric_name, value in stats.items():
-            prometheus_metrics.append(f"{metric_name} {value}")
+        if not slow_spans:
+            return
 
-        output = "\n".join(prometheus_metrics)
-        settings.logger.info(f"Prometheus metrics:\n{output}")
+        print("\n--- Performance Analysis: Slow Operations ---")
+        for span in sorted(slow_spans, key=lambda s: s.duration, reverse=True):
+            print(
+                f"- '{span.operation_name}' took {span.duration * 1000:.2f}ms "
+                f"(Trace: {span.trace_id}, Span: {span.span_id})"
+            )
+        print("-------------------------------------------------")
+        
+    def _print_trace_summary(self, trace_id: str, metrics: Dict):
+        print(f"\n--- Performance Summary for Trace {trace_id} ---")
+        print(f"  Total duration: {metrics['total_duration_ms']:.2f}ms")
+        print(f"  Total spans: {metrics['total_spans']}")
+        print(f"  Average span duration: {metrics['average_span_duration_ms']:.2f}ms")
+        print("  Span breakdown:")
+        for kind, count in metrics['span_counts'].items():
+            print(f"    - {kind}: {count}")
+        print("--------------------------------------------")

@@ -1,124 +1,86 @@
 import time
-from collections import defaultdict, deque
-from threading import Lock
+from collections import defaultdict
+from typing import Dict, List
 
-from .span import Span
-from .settings import settings
+from .span import Span, SpanKind
+from .exporters.base import BaseExporter
+from .transport import Transport
+from .context import ContextManager, get_current_context
 
-
-class SpanCollector:
-    """In-memory storage for collected spans."""
-
-    def __init__(self, max_spans=10000):
-        self._spans: deque[Span] = deque(maxlen=max_spans)
-        self._span_index = {}
-        self._trace_spans = defaultdict(list)
-        self._lock = Lock()
-
-    def add_span(self, span: Span):
-        """Thread-safe method to add a span to the collector."""
-        with self._lock:
-            self._spans.append(span)
-            self._span_index[span.context.span_id] = span
-            self._trace_spans[span.context.trace_id].append(span)
-
-    def get_span(self, span_id: str) -> Span | None:
-        """Retrieve a specific span by its ID."""
-        return self._span_index.get(span_id)
-
-    def get_trace(self, trace_id: str) -> list[Span]:
-        """Retrieve all spans belonging to a specific trace."""
-        return sorted(self._trace_spans.get(trace_id, []), key=lambda s: s.start_time)
-
-    def get_recent_spans(self, limit: int = 100) -> list[Span]:
-        """Get the most recently finished spans."""
-        with self._lock:
-            # The main deque is already ordered by finish time, so we can just slice
-            return list(self._spans)[-limit:]
-
-    def clear(self):
-        """Clear all collected spans."""
-        with self._lock:
-            self._spans.clear()
-            self._span_index.clear()
-            self._trace_spans.clear()
-
-
-class Collector:
-    """Main collector that aggregates spans and forwards them to exporters."""
-
-    def __init__(self, span_collector: SpanCollector, exporters: list):
-        self.span_collector = span_collector
+class TraceCollector:
+    def __init__(self, exporters: List[BaseExporter], transport: Transport):
         self.exporters = exporters
-        self._lock = Lock()
+        self.transport = transport
+        self.spans: Dict[str, Span] = {}
+        self.trace_roots: Dict[str, Span] = {}
+        self._finished_spans = []
+        self.context_manager = ContextManager(self)
+        # Track active spans for potential cleanup
+        self._active_spans: Dict[str, Span] = {}
 
-    def add_span(self, span: Span):
-        """Add a new span and notify all registered exporters."""
-        self.span_collector.add_span(span)
+    def start_span(self, trace_id: str, span_id: str, parent_span_id: str = None, operation_name: str = None, kind: SpanKind = SpanKind.INTERNAL, tags: dict = None, start_time: float = None) -> Span:
+        if start_time is None:
+            start_time = time.time()
+
+        span = Span(trace_id, span_id, parent_span_id, operation_name, kind, tags, start_time)
+        self.spans[span_id] = span
+        self._active_spans[span_id] = span
+
+        # If this is a root span, register it
+        if parent_span_id is None:
+            self.trace_roots[trace_id] = span
+
+        # Inject context for propagation
+        self.context_manager.inject(span)
+
+        return span
+
+    def finish_span(self, span_id: str, end_time: float = None):
+        span = self.spans.get(span_id)
+        if span and span.end_time is None:
+            span.finish(end_time)
+            self._finished_spans.append(span)
+            self._active_spans.pop(span_id, None)
+
+    def add_trace(self, span_data: dict):
+        # This method is for receiving spans from other processes
+        span = Span.from_dict(span_data)
+        self.spans[span.span_id] = span
+        if span.end_time is not None:
+            self._finished_spans.append(span)
+        else:
+            self._active_spans[span.span_id] = span
+
+        if span.parent_span_id is None:
+            self.trace_roots[span.trace_id] = span
+
+    def flush(self):
+        if not self._finished_spans:
+            return
+
+        # Group finished spans by trace ID
+        traces_to_export = defaultdict(list)
+        for span in self._finished_spans:
+            traces_to_export[span.trace_id].append(span)
+
         for exporter in self.exporters:
-            try:
-                exporter.export(span)
-            except Exception as e:
-                # An exporter failure should not bring down the tracer
-                print(f"Error in exporter {exporter.__class__.__name__}: {e}")
+            for trace_id, spans in traces_to_export.items():
+                exporter.export(trace_id, spans)
 
-    def get_trace(self, trace_id: str):
-        """Retrieve a single trace by its ID."""
-        return self.span_collector.get_trace(trace_id)
-
-    def get_span(self, span_id: str):
-        """Retrieve a single span by its ID."""
-        return self.span_collector.get_span(span_id)
-
-    def get_recent_spans(self, limit: int = 100):
-        """Get a list of recent spans for the UI."""
-        return self.span_collector.get_recent_spans(limit)
-
-    def register_exporter(self, exporter):
-        """Register a new exporter dynamically."""
-        with self._lock:
-            if exporter not in self.exporters:
-                self.exporters.append(exporter)
+        self._finished_spans.clear()
 
     def shutdown(self):
-        """Shut down the collector and all registered exporters."""
+        # Finish any active spans to avoid dangling traces on shutdown
+        for span_id, span in list(self._active_spans.items()):
+            if span.end_time is None:
+                self.finish_span(span_id)
+        
+        # Final flush to ensure all data is sent
+        self.flush()
+
         for exporter in self.exporters:
             if hasattr(exporter, 'shutdown'):
                 exporter.shutdown()
-        self.span_collector.clear()
-
-
-class CollectorSingleton:
-    """
-    A simple singleton to hold the Collector instance.
-    This is useful for components like the TUI or web server that need
-    access to the collected data but are not instantiated by the tracer.
-    """
-    _instance: Collector | None = None
-    _lock = Lock()
-
-    @classmethod
-    def get_instance(cls) -> Collector:
-        if cls._instance is None:
-            with cls._lock:
-                if cls._instance is None:  # Double-checked locking
-                    raise RuntimeError("Collector has not been initialized.")
-        return cls._instance
-
-    @classmethod
-    def initialize(cls, collector: Collector):
-        """
-        Initialize the singleton with a Collector instance.
-        This should be called once, typically when the tracer starts.
-        """
-        with cls._lock:
-            if cls._instance is not None:
-                raise RuntimeError("Collector can only be initialized once.")
-            cls._instance = collector
-
-    @classmethod
-    def shutdown_instance(cls):
-        """Shut down the singleton collector instance."""
-        if cls._instance:
-            cls._instance.shutdown()
-            cls._instance = None
+        
+        if hasattr(self.transport, 'shutdown'):
+            self.transport.shutdown()
