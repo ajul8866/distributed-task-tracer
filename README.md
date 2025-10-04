@@ -4,4 +4,4 @@ A distributed tracing and debugging toolkit for CLI-based task pipelines and wor
 
 ## Updates
 
-Commit 76
+Commit 78
