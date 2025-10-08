@@ -1,22 +1,19 @@
-"""
-Console exporter for debugging and development.
-
-This exporter simply prints the serialized spans to the console.
-It's useful for quick verification and debugging.
-"""
-
-import json
-from typing import List
-from .base import Exporter
 from ..span import Span
+from .base import BaseExporter
 
+class ConsoleExporter(BaseExporter):
+    def _export_span(self, span: Span):
+        duration_ms = span.duration_ms if span.end_time else 'N/A'
+        print(
+            f"[SPAN] {span.name} | "
+            f"ID: {span.span_id} | "
+            f"Trace: {span.trace_id} | "
+            f"Duration: {duration_ms}ms"
+        )
+        for event in span.events:
+            print(f"  - [EVENT] {event.name}")
 
-class ConsoleExporter(Exporter):
-    """Exports spans by printing them to the console."""
-
-    def export(self, spans: List[Span]) -> None:
-        """Prints the span data to standard output."""
-        for span in spans:
-            print("--- Span ---")
-            print(json.dumps(span.to_dict(), indent=2))
-            print("------------")
+    def shutdown(self):
+        print("\n[ConsoleExporter] Shutting down.")
+        super().shutdown()
+        print("[ConsoleExporter] Shutdown complete.")
