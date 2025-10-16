@@ -1,47 +1,39 @@
-import abc
-import queue
-import threading
-from typing import List
+"""Base exporter functionality."""
 
-from ..span import Span
+import abc
+from typing import Any, Dict, List
+
+from dttracer.span import Span
 
 
 class BaseExporter(abc.ABC):
-    def __init__(self):
-        # Use a queue with a maxsize to act as a buffer and block the producer
-        # when it gets full, preventing runaway memory usage.
-        self.queue = queue.Queue(maxsize=1000)
-        self._lock = threading.Lock()
-        self._stop_event = threading.Event()
-        self._thread = threading.Thread(target=self._process_loop, daemon=True)
-        self._thread.start()
-
-    def export(self, span: Span):
-        self.queue.put(span)
-
-    def _process_loop(self):
-        while not self._stop_event.is_set():
-            try:
-                # Use a timeout to periodically check the stop event
-                span = self.queue.get(timeout=0.1)
-                with self._lock:
-                    self._export_span(span)
-                self.queue.task_done()
-            except queue.Empty:
-                continue
+    """Base exporter for spans."""
 
     @abc.abstractmethod
-    def _export_span(self, span: Span):
-        ...
+    def export(self, spans: List[Span]) -> None:
+        """Export a list of spans.
 
-    def shutdown(self):
-        self._stop_event.set()
-        self._thread.join(timeout=5)
-        # Process any remaining spans in the queue
-        while not self.queue.empty():
-            try:
-                span = self.queue.get_nowait()
-                with self._lock:
-                    self._export_span(span)
-            except queue.Empty:
-                break
+        Args:
+            spans: The spans to export.
+        """
+        pass
+
+    def export_dict(self, span_dict: Dict[str, Any]) -> None:
+        """Export a span dictionary.
+
+        Args:
+            span_dict: The span dictionary to export.
+        """
+        # Default implementation does nothing
+        pass
+
+    def close(self) -> None:
+        """Close the exporter and flush any pending data."""
+        # Default implementation does nothing
+        pass
+
+    @property
+    @abc.abstractmethod
+    def name(self) -> str:
+        """Get the name of the exporter."""
+        pass

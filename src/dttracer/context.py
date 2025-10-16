@@ -1,144 +1,140 @@
-"""Context management for distributed tracing.
+"""Context management for distributed tracing."""
 
-This module provides utilities for managing and propagating trace context,
-allowing spans to be linked across different processes, services, and
-components. The context is typically serialized and passed via headers,
-environment variables, or other metadata carriers.
-
-The primary data structure is the `SpanContext`, which holds the necessary
-information to identify a trace and a specific span within that trace.
-"""
-
-import os
+import contextvars
 import uuid
 from typing import Any, Dict, Optional
 
-from .logger import get_logger
+# Global context variables
+_current_span: contextvars.ContextVar[Optional[Dict[str, Any]]] = contextvars.ContextVar(
+    "current_span", default=None
+)
 
-# Configure logger for this module
-log = get_logger(__name__)
+_trace_id: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
+    "trace_id", default=None
+)
+
+_baggage: contextvars.ContextVar[Dict[str, str]] = contextvars.ContextVar(
+    "baggage", default={}
+)
 
 
-class SpanContext:
-    """A container for trace context information.
+def generate_trace_id() -> str:
+    """Generate a new trace ID.
 
-    This object holds the identifiers that allow a trace to be reconstructed
-    and a new span to be linked to an existing trace.
+    Returns:
+        A unique trace ID string.
     """
+    return str(uuid.uuid4())
 
-    def __init__(
-        self,
-        trace_id: Optional[str] = None,
-        span_id: Optional[str] = None,
-        baggage: Optional[Dict[str, Any]] = None,
-    ):
-        """Initializes a SpanContext.
 
-        Args:
-            trace_id: The unique identifier for the entire trace. If None,
-                a new UUID will be generated.
-            span_id: The unique identifier for the current span. If None,
-                a new UUID will be generated.
-            baggage: A dictionary of user-defined key-value pairs to be
-                propagated along with the context.
-        """
-        self.trace_id = trace_id or str(uuid.uuid4())
-        self.span_id = span_id or str(uuid.uuid4())
-        self.baggage = baggage or {}
+def generate_span_id() -> str:
+    """Generate a new span ID.
 
-    def to_headers(self) -> Dict[str, str]:
-        """Serializes the context into a dictionary of headers.
+    Returns:
+        A unique span ID string.
+    """
+    return str(uuid.uuid4())
 
-        This is useful for injecting the context into network requests or
-        other out-of-band communication channels.
 
-        Returns:
-            A dictionary representation of the context.
-        """
-        headers = {
-            "x-dttracer-trace-id": self.trace_id,
-            "x-dttracer-span-id": self.span_id,
-        }
-        # Prefix baggage items
-        for key, value in self.baggage.items():
-            headers[f"x-dttracer-baggage-{key}"] = str(value)
-        return headers
+def get_trace_id() -> Optional[str]:
+    """Get the current trace ID.
 
-    @classmethod
-    def from_headers(cls, headers: Dict[str, str]) -> "SpanContext":
-        """Deserializes a SpanContext from a dictionary of headers.
+    Returns:
+        The current trace ID or None if not set.
+    """
+    return _trace_id.get()
 
-        Args:
-            headers: A dictionary containing the context information.
 
-        Returns:
-            A SpanContext instance.
-        """
-        trace_id = headers.get("x-dttracer-trace-id") or str(uuid.uuid4())
-        span_id = headers.get("x-dttracer-span-id") or str(uuid.uuid4())
-        baggage = {
-            key.replace("x-dttracer-baggage-", ""): value
-            for key, value in headers.items()
-            if key.startswith("x-dttracer-baggage-")
-        }
-        return cls(trace_id=trace_id, span_id=span_id, baggage=baggage)
+def set_trace_id(trace_id: str) -> None:
+    """Set the current trace ID.
 
-    def to_dict(self) -> Dict[str, Any]:
-        """Serializes the context into a dictionary.
+    Args:
+        trace_id: The trace ID to set.
+    """
+    _trace_id.set(trace_id)
 
-        Returns:
-            A dictionary representation of the context.
-        """
-        return {
-            "trace_id": self.trace_id,
-            "span_id": self.span_id,
-            "baggage": self.baggage,
-        }
 
-    @classmethod
-    def from_dict(cls, data: Dict[str, Any]) -> "SpanContext":
-        """Deserializes a SpanContext from a dictionary.
+def get_current_span() -> Optional[Dict[str, Any]]:
+    """Get the current span context.
 
-        Args:
-            data: A dictionary containing the context information.
+    Returns:
+        The current span context or None if not set.
+    """
+    return _current_span.get()
 
-        Returns:
-            A SpanContext instance.
-        """
-        return cls(
-            trace_id=data.get("trace_id"),
-            span_id=data.get("span_id"),
-            baggage=data.get("baggage"),
-        )
 
-    @classmethod
-    def from_current_environment(cls) -> "SpanContext":
-        """Creates a SpanContext from environment variables.
+def set_current_span(span: Optional[Dict[str, Any]]) -> None:
+    """Set the current span context.
 
-        This is the primary method for 'receiving' context in a new process,
-        such as a script executed by the CLI proxy.
+    Args:
+        span: The span context to set.
+    """
+    _current_span.set(span)
 
-        Returns:
-            A SpanContext instance, populated from environment variables
-            or a new one if no context is found.
-        """
-        headers = {
-            "x-dttracer-trace-id": os.getenv("DTT_TRACE_ID"),
-            "x-dttracer-span-id": os.getenv("DTT_PARENT_SPAN_ID"),
-        }
-        baggage = {
-            key.replace("DTT_BAGGAGE_", ""): value
-            for key, value in os.environ.items()
-            if key.startswith("DTT_BAGGAGE_")
-        }
-        # Merge baggage into headers for deserialization
-        for key, value in baggage.items():
-            headers[f"x-dttracer-baggage-{key}"] = value
-        return cls.from_headers(headers)
 
-    def __repr__(self) -> str:
-        return (
-            f"SpanContext(trace_id='{self.trace_id}',"
-            f" span_id='{self.span_id}',"
-            f" baggage={self.baggage})"
-        )
+def get_baggage_item(key: str) -> Optional[str]:
+    """Get a baggage item by key.
+
+    Args:
+        key: The baggage item key.
+
+    Returns:
+        The baggage item value or None if not found.
+    """
+    return _baggage.get().get(key)
+
+
+def set_baggage_item(key: str, value: str) -> None:
+    """Set a baggage item.
+
+    Args:
+        key: The baggage item key.
+        value: The baggage item value.
+    """
+    baggage = _baggage.get()
+    baggage[key] = value
+    _baggage.set(baggage)
+
+
+def get_all_baggage_items() -> Dict[str, str]:
+    """Get all baggage items.
+
+    Returns:
+        A dictionary of all baggage items.
+    """
+    return _baggage.get().copy()
+
+
+def clear_baggage() -> None:
+    """Clear all baggage items."""
+    _baggage.set({})
+
+
+def copy_context() -> Dict[str, Any]:
+    """Copy the current tracing context.
+
+    Returns:
+        A dictionary containing the current context.
+    """
+    return {
+        "trace_id": get_trace_id(),
+        "current_span": get_current_span(),
+        "baggage": get_all_baggage_items(),
+    }
+
+
+def restore_context(context: Dict[str, Any]) -> None:
+    """Restore a tracing context.
+
+    Args:
+        context: The context dictionary to restore.
+    """
+    if "trace_id" in context:
+        set_trace_id(context["trace_id"])
+
+    if "current_span" in context:
+        set_current_span(context["current_span"])
+
+    if "baggage" in context:
+        for key, value in context["baggage"].items():
+            set_baggage_item(key, value)
