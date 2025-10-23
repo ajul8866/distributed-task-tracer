@@ -1,100 +1,165 @@
 """Core tracing logic."""
-
-import threading
-import time
+import os
+import atexit
 import uuid
-from typing import List, Optional, Dict
+from typing import Any, Dict, Optional, List, Callable
 
 from .span import Span
-from .context import Context, current_context
-from .exporters import get_exporter, list_exporters, register_exporter
-from .settings import get_settings
+from .exporters.base import Exporter
+from .exporters.console import ConsoleExporter
+from .settings import SETTINGS
 
 
 class Tracer:
-    """The central tracer for creating and managing spans."""
+    """Manages the creation and lifecycle of spans."""
 
-    def __init__(self):
-        self._active_spans: List[Span] = []
-        self._lock = threading.Lock()
-        self._exporters = {}
-        self._initialize_exporters()
+    def __init__(self, service_name: str) -> None:
+        self.service_name = service_name
+        self.active_spans: Dict[str, Span] = {}
+        self.exporters: List[Exporter] = []
+        self._is_active = True
 
-    def _initialize_exporters(self):
-        """Initializes and configures exporters based on settings."""
-        settings = get_settings()
-        exporter_configs = settings.get('exporters', {})
+        # Default to console exporter if no exporters are configured
+        if not self.exporters:
+            if SETTINGS["CONSOLE_ENABLED"]:
+                self.add_exporter(ConsoleExporter())
+            # Future exporters like APIExporter will be added here
 
-        # Ensure a default exporter is configured if none are specified
-        if not exporter_configs:
-            exporter_configs = {'console': {}}
+        atexit.register(self.shutdown)
 
-        for name, config in exporter_configs.items():
-            try:
-                exporter_class = get_exporter(name)
-                self._exporters[name] = exporter_class(options=config)
-            except KeyError:
-                print(f"Warning: Exporter '{name}' is not available. Skipping.")
-                print(f"Available exporters: {', '.join(list_exporters())}")
+    def add_exporter(self, exporter: Exporter) -> None:
+        """Add an exporter to the tracer."""
+        self.exporters.append(exporter)
 
     def start_span(
         self,
-        operation_name: str,
-        parent_context: Optional[Context] = None,
-        tags: Optional[Dict[str, Any]] = None,
+        name: str,
+        parent: Optional[Span] = None,
+        context: Optional[Dict[str, Any]] = None,
     ) -> Span:
-        """Starts a new span."""
-        trace_id = str(uuid.uuid4())
-        parent_span_id = parent_context.span_id if parent_context else None
+        """Start a new span."""
+        trace_id = None
+        parent_id = None
 
-        span = Span(
-            operation_name=operation_name,
-            trace_id=trace_id,
-            parent_span_id=parent_span_id,
-            tags=tags or {},
-        )
+        if parent:
+            trace_id = parent.trace_id
+            parent_id = parent.span_id
+        else:
+            # This is a root span
+            trace_id = str(uuid.uuid4())
 
-        with self._lock:
-            self._active_spans.append(span)
-
-        # Propagate context
-        current_context.set(span.context)
-
+        span = Span(name=name, trace_id=trace_id, parent_id=parent_id, context=context)
+        self.active_spans[span.span_id] = span
         return span
 
-    def end_span(self, span: Span):
-        """Finishes a span and exports it."""
-        if span.end_time:
-            return  # Span already ended
+    def finish_span(self, span: Span, status: str = "ok") -> None:
+        """Finish a span and export it."""
+        span.finish(status)
+        if span.span_id in self.active_spans:
+            del self.active_spans[span.span_id]
 
-        span.end()
-        with self._lock:
-            if span in self._active_spans:
-                self._active_spans.remove(span)
+        if self._is_active:
+            for exporter in self.exporters:
+                exporter.export(span)
 
-        # Export the span using all configured exporters
-        for exporter in self._exporters.values():
+    def shutdown(self) -> None:
+        """Shutdown the tracer and flush all remaining spans."""
+        self._is_active = False
+        # Export any active spans before shutting down
+        for span in list(self.active_spans.values()):
+            self.finish_span(span, "shutdown")
+
+        for exporter in self.exporters:
             try:
-                exporter.export([span])
+                exporter.shutdown()
             except Exception as e:
-                print(f"Error exporting span with {exporter.get_name()}: {e}")
-
-    def get_active_spans(self) -> List[Span]:
-        """Returns a copy of the list of currently active spans."""
-        with self._lock:
-            return self._active_spans.copy()
+                print(f"Error shutting down exporter: {e}")
 
 
-# A singleton instance for easy access
-_tracer_instance = None
-_tracer_lock = threading.Lock()
+# Global tracer instance
+_global_tracer: Optional[Tracer] = None
 
 
-def get_tracer() -> Tracer:
-    """Returns the singleton tracer instance."""
-    global _tracer_instance
-    if _tracer_instance is None:
-        with _tracer_lock:
-            if _tracer_instance is None:
-                _tracer_instance = Tracer()
-    return _tracer_instance
+def init_tracer(service_name: str) -> Tracer:
+    """Initialize the global tracer instance."""
+    global _global_tracer  # noqa: PLW0603
+    _global_tracer = Tracer(service_name=service_name)
+    return _global_tracer
+
+
+def get_tracer() -> Optional[Tracer]:
+    """Get the current global tracer instance."""
+    return _global_tracer
+
+
+class DummySpan:
+    """A dummy span that does nothing. Used when tracer is not initialized."""
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self.trace_id = ""
+        self.span_id = ""
+        self.parent_id = None
+        self.start_time = 0
+        self.end_time: Optional[float] = None
+        self.duration: Optional[float] = None
+        self.status = "ok"
+        self.tags: Dict[str, Any] = {}
+        self.logs: list[Dict[str, Any]] = []
+        self.context = {}
+
+    def set_tag(self, key: str, value: Any) -> None:
+        """Set a tag (no-op)."""
+        pass
+
+    def log_event(self, level: str, message: str, **kwargs: Any) -> None:
+        """Log an event (no-op)."""
+        pass
+
+    def finish(self, status: str = "ok") -> None:
+        """Finish the span (no-op)."""
+        pass
+
+    def __enter__(self) -> "DummySpan":
+        """Return self for context manager use."""
+        return self
+
+    def __exit__(
+        self, exc_type: Any, exc_val: Any, exc_tb: Any
+    ) -> None:  # pragma: no cover
+        """Exit context manager (no-op)."""
+        pass
+
+
+def trace(name: Optional[str] = None) -> Callable:
+    """Decorator to trace a function."""
+
+    def decorator(func: Callable) -> Callable:
+        func_name = name or f"{func.__module__}.{func.__qualname__}"
+
+        def wrapper(*args: Any, **kwargs: Any) -> Any:
+            tracer = get_tracer()
+            if not tracer:
+                # If tracer is not initialized, just execute the function
+                return func(*args, **kwargs)
+
+            with tracer.start_span(func_name) as span:
+                # Add function arguments as tags
+                if SETTINGS["INCLUDE_ARGS"]:
+                    for i, arg in enumerate(args):
+                        span.set_tag(f"arg.{i}", str(arg))
+                    for key, value in kwargs.items():
+                        span.set_tag(f"arg.{key}", str(value))
+
+                try:
+                    result = func(*args, **kwargs)
+                    return result
+                except Exception as e:
+                    span.set_tag("error", True)
+                    span.log_event("error", str(e))
+                    span.finish("error")
+                    raise
+
+        return wrapper
+
+    return decorator
