@@ -1,101 +1,174 @@
-"""Transport layer for sending trace data."""
+"""Transports span data from tracer to collector."""
 
 import abc
 import json
+import socket
+import threading
+import time
 from typing import Any, Dict, List, Optional
 
-import httpx
-
-from dttracer.settings import get_settings
-
-
-class TransportError(Exception):
-    """Exception raised when transport operations fail."""
-
-    pass
+from dttracer.logger import logger
+from dttracer.settings import SETTINGS
+from dttracer.span import Span
 
 
-class BaseTransport(abc.ABC):
-    """Base class for trace data transport."""
+class TransportException(Exception):
+    """Exception raised for errors in the Transport layer."""
+
+
+class TransportBase(abc.ABC):
+    """Abstract base class for transport mechanisms."""
 
     @abc.abstractmethod
-    def send(self, data: List[Dict[str, Any]]) -> None:
-        """Send trace data.
+    def send(self, span: Span) -> None:
+        """Send a single span."""
+        pass
 
-        Args:
-            data: The trace data to send.
+    @abc.abstractmethod
+    def send_batch(self, spans: List[Span]) -> None:
+        """Send a batch of spans."""
+        pass
 
-        Raises:
-            TransportError: If sending fails.
-        """
+    @abc.abstractmethod
+    def flush(self, timeout: Optional[float] = None) -> None:
+        """Flush any pending spans."""
+        pass
+
+    @abc.abstractmethod
+    def close(self) -> None:
+        """Close the transport and release resources."""
         pass
 
 
-class HTTPTransport(BaseTransport):
-    """HTTP transport for sending trace data to a collector."""
+class UdpTransport(TransportBase):
+    """Sends span data over UDP."""
 
-    def __init__(
-        self,
-        endpoint: Optional[str] = None,
-        timeout: int = 10,
-        headers: Optional[Dict[str, str]] = None,
-    ):
-        """Initialize HTTP transport.
+    def __init__(self, host: str = "localhost", port: int = SETTINGS.collector_port):
+        self.host = host
+        self.port = port
+        self._socket = None
+        self._lock = threading.Lock()
+        self._connect()
 
-        Args:
-            endpoint: The collector endpoint URL. If None, uses settings.
-            timeout: Request timeout in seconds.
-            headers: Additional headers to include in requests.
-        """
-        settings = get_settings()
-        self.endpoint = endpoint or settings.collector_endpoint
-        self.timeout = timeout
-        self.headers = headers or {"Content-Type": "application/json"}
-        self.client = httpx.Client(timeout=timeout, headers=self.headers)
-
-    def send(self, data: List[Dict[str, Any]]) -> None:
-        """Send trace data via HTTP.
-
-        Args:
-            data: The trace data to send.
-
-        Raises:
-            TransportError: If sending fails.
-        """
+    def _connect(self) -> None:
+        """Create a UDP socket."""
         try:
-            response = self.client.post(
-                f"{self.endpoint}/api/v1/spans",
-                content=json.dumps(data),
-            )
-            response.raise_for_status()
-        except httpx.HTTPError as e:
-            raise TransportError(f"HTTP transport error: {e}") from e
-        except Exception as e:
-            raise TransportError(f"Unexpected error during transport: {e}") from e
+            self._socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        except OSError as e:
+            logger.error(f"Failed to create UDP socket: {e}")
+            raise TransportException("UDP socket creation failed") from e
+
+    def send(self, span: Span) -> None:
+        """Send a single span."""
+        self.send_batch([span])
+
+    def send_batch(self, spans: List[Span]) -> None:
+        """Send a batch of spans."""
+        if not self._socket:
+            raise TransportException("UDP socket is not connected.")
+
+        data_to_send = []
+        for span in spans:
+            try:
+                data_to_send.append(span.to_dict())
+            except Exception as e:
+                logger.warning(f"Could not serialize span {span.trace_id}:{span.id}: {e}")
+
+        if not data_to_send:
+            return
+
+        message = json.dumps(data_to_send).encode("utf-8")
+
+        with self._lock:
+            try:
+                self._socket.sendto(message, (self.host, self.port))
+            except OSError as e:
+                logger.error(f"Failed to send data to collector at {self.host}:{self.port}: {e}")
+                # Consider implementing a retry or fallback mechanism here
+                raise TransportException("UDP send failed") from e
+
+    def flush(self, timeout: Optional[float] = None) -> None:
+        """UDP is connectionless, so flushing is a no-op."""
+        logger.debug("UDP transport flush called (no-op).")
 
     def close(self) -> None:
-        """Close the HTTP client."""
-        self.client.close()
+        """Close the UDP socket."""
+        with self._lock:
+            if self._socket:
+                try:
+                    self._socket.close()
+                    logger.debug("UDP transport closed.")
+                except OSError as e:
+                    logger.error(f"Error closing UDP socket: {e}")
+                finally:
+                    self._socket = None
 
-    @property
-    def name(self) -> str:
-        """Get the name of the transport."""
-        return "http"
+
+class HttpTransport(TransportBase):
+    """Sends span data over HTTP."""
+
+    def __init__(self, endpoint: str = f"http://localhost:{SETTINGS.web_server_port}/api/spans"):
+        self.endpoint = endpoint
+        try:
+            import requests
+        except ImportError:
+            logger.critical("'requests' library is not installed. HttpTransport cannot be used.")
+            raise TransportException("HTTP client library 'requests' not found.")
+        self._session = requests.Session()
+        # TODO: Add retry logic, timeouts, and authentication
+        self._session.headers.update({"Content-Type": "application/json"})
+        logger.info(f"HttpTransport initialized for endpoint: {self.endpoint}")
+
+    def send(self, span: Span) -> None:
+        """Send a single span."""
+        self.send_batch([span])
+
+    def send_batch(self, spans: List[Span]) -> None:
+        """Send a batch of spans via HTTP POST."""
+        if not self._session:
+            raise TransportException("HTTP session is not initialized.")
+
+        data_to_send = []
+        for span in spans:
+            try:
+                data_to_send.append(span.to_dict())
+            except Exception as e:
+                logger.warning(f"Could not serialize span {span.trace_id}:{span.id}: {e}")
+
+        if not data_to_send:
+            return
+
+        try:
+            response = self._session.post(self.endpoint, json=data_to_send, timeout=5)
+            response.raise_for_status()  # Raise an exception for bad status codes (4xx or 5xx)
+        except Exception as e:
+            logger.error(f"Failed to send data to HTTP endpoint {self.endpoint}: {e}")
+            # Consider implementing a retry or fallback mechanism here
+            raise TransportException("HTTP request failed") from e
+
+    def flush(self, timeout: Optional[float] = None) -> None:
+        """HTTP requests are synchronous, so flushing is a no-op."""
+        logger.debug("HTTP transport flush called (no-op).")
+
+    def close(self) -> None:
+        """Close the HTTP session."""
+        if self._session:
+            self._session.close()
+            logger.debug("HTTP transport closed.")
+            self._session = None
 
 
-class NoopTransport(BaseTransport):
-    """No-op transport that doesn't send data anywhere."""
+class NoOpTransport(TransportBase):
+    """A transport that does nothing. Used for testing or when tracing is disabled."""
 
-    def send(self, data: List[Dict[str, Any]]) -> None:
-        """Pretend to send trace data.
-
-        Args:
-            data: The trace data to "send".
-        """
-        # Do nothing
+    def send(self, span: Span) -> None:
         pass
 
-    @property
-    def name(self) -> str:
-        """Get the name of the transport."""
-        return "noop"
+    def send_batch(self, spans: List[Span]) -> None:
+        pass
+
+    def flush(self, timeout: Optional[float] = None) -> None:
+        pass
+
+    def close(self) -> None:
+        pass
