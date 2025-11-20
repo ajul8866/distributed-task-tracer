@@ -1,25 +1,29 @@
+"""Global configuration settings for the distributed-task-tracer."""
+
 import os
+from pathlib import Path
 from typing import Optional
 
+# Default path to the configuration file
+DEFAULT_CONFIG_PATH: Path = Path.home() / ".config" / "dttracer" / "config.yaml"
 
-class Settings:
-    TRACE_ID_HEADER = "X-Trace-Id"
-    DEFAULT_COLLECTOR_ENDPOINT = "http://localhost:4318"
-    DEFAULT_EXPORT_INTERVAL = 5  # seconds
+# Environment variable to override the default config path
+CONFIG_PATH_ENV_VAR: str = "DTTRACER_CONFIG_PATH"
 
-    def __init__(self) -> None:
-        # Collector endpoint for OTLP/gRPC ingestion
-        self.collector_endpoint: str = os.getenv(
-            "DTT_COLLECTOR_ENDPOINT", self.DEFAULT_COLLECTOR_ENDPOINT
-        )
 
-        # How often to flush spans in seconds
-        self.export_interval: int = int(os.getenv("DTT_EXPORT_INTERVAL", str(self.DEFAULT_EXPORT_INTERVAL)))
+def get_config_path() -> Optional[Path]:
+    """Retrieves the path to the configuration file.
 
-        # Path to a service-specific configuration file
-        # Contains things like service name, environment, etc.
-        self.service_config_path: Optional[str] = os.getenv("DTT_SERVICE_CONFIG_PATH")
-        
-        # Span sampling configuration
-        self.sampler_type: str = os.getenv("DTT_SAMPLER_TYPE", "always_on")
-        self.sampler_param: float = float(os.getenv("DTT_SAMPLER_PARAM", "1.0"))
+    The path is determined in the following order:
+    1. The value of the `DTTRACER_CONFIG_PATH` environment variable.
+    2. The default path (`~/.config/dttracer/config.yaml`).
+
+    Returns:
+        The path to the configuration file, or None if the file does not exist.
+    """
+    config_path_str = os.getenv(CONFIG_PATH_ENV_VAR)
+    if config_path_str:
+        return Path(config_path_str)
+    if DEFAULT_CONFIG_PATH.exists():
+        return DEFAULT_CONFIG_PATH
+    return None
